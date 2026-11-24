@@ -36,8 +36,12 @@ targets:
     postBuildScripts:
       # M0 SPIKE: launchd agent so the app-group Mach service is registered with launchd (an
       # NSXPCListener in a LaunchServices-launched app never becomes reachable by name).
+      # outputFiles is load-bearing: without it the new build system may run this after
+      # code signing and break the bundle's seal.
       - name: Write spike launch agent plist
         basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/io.burns.webserial.agent.plist
         script: |
           set -euo pipefail
           if [ -z "${DEVELOPMENT_TEAM:-}" ]; then
@@ -63,6 +67,8 @@ targets:
     sources:
       - path: Extension/Sources
       - path: Shared # M0 SPIKE
+      - path: ../extension/dist
+        buildPhase: resources
     entitlements:
       path: Extension/WebSerialExtension.entitlements
       properties:
@@ -78,19 +84,6 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.Safari.web-extension
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SafariWebExtensionHandler
-    postBuildScripts:
-      - name: Copy web extension resources
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          SRC="${SRCROOT}/../extension/dist"
-          if [ ! -d "$SRC" ]; then
-            echo "error: extension/dist missing - run 'make ext' first" >&2
-            exit 1
-          fi
-          DEST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
-          mkdir -p "$DEST"
-          rsync -a "$SRC"/ "$DEST"/
 packages:
   SerialCore:
     path: SerialCore
