@@ -19,7 +19,7 @@ build-unsigned: generate
 	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug CODE_SIGNING_ALLOWED=NO build
 
 release: generate
-	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Release -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS=--timestamp build
+	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Release -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS=--timestamp CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO build
 
 notarize: release
 	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(RELEASE_APP)"
