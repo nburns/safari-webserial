@@ -1,1 +1,4 @@
+CODE_SIGN_STYLE = Automatic
+
+// Local.xcconfig (gitignored) overrides: team ID, identity, signing style.
 #include? "Local.xcconfig"
