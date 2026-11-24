@@ -2,6 +2,10 @@ import SwiftUI
 
 @main
 struct WebSerialApp: App {
+    init() {
+        SpikeXPCListener.shared.start() // M0 SPIKE
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

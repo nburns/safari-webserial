@@ -19,7 +19,7 @@
 - **Content script** (`extension/src/content`): injects the polyfill at `document_start`, relays messages over a nonce-keyed `postMessage` channel to a `browser.runtime` port.
 - **Background** (`extension/src/background`): owns the single long-lived `connectNative` port; attaches browser-asserted origin metadata to every request.
 - **Appex** (`app/Extension`): `SafariWebExtensionHandler`, a thin relay to the main app's XPC service. No serial I/O, no state (ADR 0001).
-- **Main app** (`app/WebSerial`): chooser UI, grant store, XPC listener (code-signature-validated), port ownership and arbitration.
+- **Main app** (`app/WebSerial`): chooser UI, grant store, XPC listener (code-signature-validated, ADR 0004), port ownership and arbitration. Registered as a launchd agent (`SMAppService`) that vends the app-group Mach service, so launchd starts it on demand (ADR 0003).
 - **SerialCore** (`app/SerialCore`): SPM package; IOKit enumeration and termios I/O, tested against `socat` PTY pairs without Safari.
 
 ## Flow examples

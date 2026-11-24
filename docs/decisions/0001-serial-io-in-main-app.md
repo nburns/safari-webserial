@@ -16,4 +16,4 @@ All serial I/O, the grant store, and the chooser UI live in the un-sandboxed mai
 - Single source of truth for grants and port ownership; exclusive-access arbitration works across Safari and Safari Technology Preview (each has its own appex process).
 - The chooser is trusted native UI the appex could not have presented anyway.
 - Cost: one extra IPC hop. XPC carries binary natively; the JSON/base64 native-messaging hop is the unavoidable bottleneck, so the XPC hop is negligible at serial data rates (921600 baud ≈ 92 KB/s).
-- The app must be launchable on demand from the appex (`NSWorkspace`) and the relay must tolerate either side restarting (M5).
+- The app must be launchable on demand from the appex and the relay must tolerate either side restarting (M5). Launch-on-demand is via launchd, not `NSWorkspace`; see ADR 0003.

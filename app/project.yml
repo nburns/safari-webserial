@@ -33,6 +33,30 @@ targets:
     dependencies:
       - target: WebSerialExtension
       - package: SerialCore
+    postBuildScripts:
+      # M0 SPIKE: launchd agent so the app-group Mach service is registered with launchd (an
+      # NSXPCListener in a LaunchServices-launched app never becomes reachable by name).
+      - name: Write spike launch agent plist
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [ -z "${DEVELOPMENT_TEAM:-}" ]; then
+            echo "warning: DEVELOPMENT_TEAM unset; skipping launch agent plist (XPC unusable in this build)"
+            exit 0
+          fi
+          DIR="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Library/LaunchAgents"
+          mkdir -p "$DIR"
+          PLIST="$DIR/io.burns.webserial.agent.plist"
+          rm -f -- "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :Label string io.burns.webserial.agent" \
+            -c "Add :BundleProgram string Contents/MacOS/WebSerial" \
+            -c "Add :MachServices dict" \
+            -c "Add :MachServices:${DEVELOPMENT_TEAM}.io.burns.webserial.xpc bool true" \
+            -c "Add :AssociatedBundleIdentifiers array" \
+            -c "Add :AssociatedBundleIdentifiers:0 string ${PRODUCT_BUNDLE_IDENTIFIER}" \
+            -c "Add :LimitLoadToSessionType string Aqua" \
+            -c "Add :ProcessType string Interactive" \
+            "$PLIST"
   WebSerialExtension:
     type: app-extension
     platform: macOS

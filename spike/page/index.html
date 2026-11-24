@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebSerial M0 spike</title>
+<p>M0 spike harness. Drive from the console: <code>await spike.status()</code>, <code>await spike.rtt("xpc", 65536, 200)</code>, <code>await spike.pipelined("xpc", 65536, 16 * 1024 * 1024, 8)</code>.</p>
+<pre id="out"></pre>
+<script>
+"use strict";
+let rid = 0;
+const waits = new Map();
+addEventListener("message", (e) => {
+  if (e.source !== window || !e.data || e.data.src !== "ws-spike-ext") return;
+  const w = waits.get(e.data.res.rid);
+  if (w) { waits.delete(e.data.res.rid); w(e.data.res); }
+});
+function call(req, timeoutMs = 30000) {
+  const r = ++rid;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { waits.delete(r); reject(new Error("timeout " + JSON.stringify(req).slice(0, 80))); }, timeoutMs);
+    waits.set(r, (res) => { clearTimeout(timer); res.error ? reject(new Error(res.error)) : resolve(res); });
+    postMessage({ src: "ws-spike-page", req: { ...req, rid: r } }, location.origin);
+  });
+}
+function b64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function unb64(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function payload(size) {
+  const p = new Uint8Array(size);
+  for (let i = 0; i < size; i++) p[i] = (i * 31 + 7) & 0xff;
+  return p;
+}
+function same(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+const pct = (s, q) => s[Math.min(s.length - 1, Math.floor(s.length * q))];
+const spike = {
+  status: () => call({ op: "status" }),
+  info: (via) => call({ op: "info", via }),
+  hello: () => call({ op: "hello" }),
+  async rtt(op, size, n, via) {
+    const p = payload(size);
+    const samples = [];
+    const pids = new Set();
+    const t0 = performance.now();
+    for (let i = 0; i < n; i++) {
+      const t = performance.now();
+      const res = await call({ op, via, data: b64(p) });
+      const back = unb64(res.data);
+      samples.push(performance.now() - t);
+      if (!same(back, p)) throw new Error("payload mismatch at " + i);
+      pids.add(res.pid);
+    }
+    const total = (performance.now() - t0) / 1000;
+    samples.sort((a, b) => a - b);
+    return { op, via: via || "port", size, n, p50: +pct(samples, 0.5).toFixed(2), p90: +pct(samples, 0.9).toFixed(2), p99: +pct(samples, 0.99).toFixed(2),
+             max: +samples[samples.length - 1].toFixed(2), MBps: +((size * n) / total / 1e6).toFixed(2), appexPids: [...pids] };
+  },
+  async pipelined(op, size, totalBytes, inflight) {
+    const p = payload(size);
+    const enc = b64(p);
+    const count = Math.ceil(totalBytes / size);
+    let sent = 0, done = 0;
+    const t0 = performance.now();
+    await new Promise((resolve, reject) => {
+      const pump = () => {
+        while (sent < count && sent - done < inflight) {
+          sent++;
+          call({ op, data: enc }).then((res) => {
+            if (res.data.length !== enc.length) return reject(new Error("length mismatch"));
+            done++;
+            if (done === count) resolve(); else pump();
+          }, reject);
+        }
+      };
+      pump();
+    });
+    const secs = (performance.now() - t0) / 1000;
+    return { op, size, count, inflight, secs: +secs.toFixed(2), MBps: +((size * count) / secs / 1e6).toFixed(2) };
+  },
+};
+window.spike = spike;
+window.run = (name, fn) => { window.__r = window.__r || {}; window.__r[name] = "pending"; fn().then((v) => { window.__r[name] = v; }, (e) => { window.__r[name] = "ERROR " + e.message; }); return "started"; };
+</script>

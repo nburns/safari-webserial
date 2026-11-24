@@ -22,5 +22,7 @@
 	<string>1</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License</string>
+	<key>WSAppGroupIdentifier</key>
+	<string>$(TeamIdentifierPrefix)io.burns.webserial</string>
 </dict>
 </plist>

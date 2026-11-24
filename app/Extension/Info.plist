@@ -27,5 +27,7 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler</string>
 	</dict>
+	<key>WSAppGroupIdentifier</key>
+	<string>$(TeamIdentifierPrefix)io.burns.webserial</string>
 </dict>
 </plist>
