@@ -1,0 +1,30 @@
+# Architecture
+
+```
+┌─ Safari ────────────────────────────────┐    ┌─ WebSerial.app (Developer ID, un-sandboxed) ─┐
+│  page world: serial-polyfill.js         │    │  Chooser window (shows origin, device list)  │
+│    ↕ postMessage, nonce-keyed channel   │    │  Grants store (per-origin, revocable)        │
+│  content script (isolated world)        │    │  SerialCore: IOKit enumeration,              │
+│    ↕ browser.runtime Port               │    │    POSIX/termios I/O, DispatchSourceRead     │
+│  background page                        │    └──────────────────▲───────────────────────────┘
+│    ↕ connectNative Port (JSON+base64)   │                       │ XPC (app-group Mach service,
+│  appex: SafariWebExtensionHandler ──────┼───────────────────────┘      binary-clean, typed)
+│  (sandboxed, thin relay only)           │
+└─────────────────────────────────────────┘
+```
+
+## Components
+
+- **Polyfill** (`extension/src/polyfill`): full `navigator.serial` implementation in the page world over a pluggable transport. Production transport speaks to the content script; the test transport is an in-page fake that lets the WPT `serial/` suite run unmodified.
+- **Content script** (`extension/src/content`): injects the polyfill at `document_start`, relays messages over a nonce-keyed `postMessage` channel to a `browser.runtime` port.
+- **Background** (`extension/src/background`): owns the single long-lived `connectNative` port; attaches browser-asserted origin metadata to every request.
+- **Appex** (`app/Extension`): `SafariWebExtensionHandler`, a thin relay to the main app's XPC service. No serial I/O, no state (ADR 0001).
+- **Main app** (`app/WebSerial`): chooser UI, grant store, XPC listener (code-signature-validated), port ownership and arbitration.
+- **SerialCore** (`app/SerialCore`): SPM package; IOKit enumeration and termios I/O, tested against `socat` PTY pairs without Safari.
+
+## Flow examples
+
+- `requestPort()`: page → content → background (origin attached) → appex → XPC → app shows native chooser → grant recorded → port descriptor flows back.
+- Data read: app `DispatchSourceRead` → XPC → appex → base64 chunk over native port → background → content → polyfill `ReadableStream` (credit-based flow control keeps backpressure real end-to-end).
+
+See `docs/decisions/` for why, and `docs/protocol.md` for the bridge protocol.

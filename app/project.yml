@@ -1,0 +1,74 @@
+name: WebSerial
+options:
+  bundleIdPrefix: io.burns
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+targets:
+  WebSerial:
+    type: application
+    platform: macOS
+    sources:
+      - path: WebSerial/Sources
+    entitlements:
+      path: WebSerial/WebSerial.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(TeamIdentifierPrefix)io.burns.webserial
+    info:
+      path: WebSerial/Info.plist
+      properties:
+        CFBundleDisplayName: WebSerial for Safari
+        CFBundleShortVersionString: "0.1.0"
+        NSHumanReadableCopyright: "MIT License"
+    dependencies:
+      - target: WebSerialExtension
+      - package: SerialCore
+  WebSerialExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Extension/Sources
+    entitlements:
+      path: Extension/WebSerialExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - $(TeamIdentifierPrefix)io.burns.webserial
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: WebSerial for Safari
+        CFBundleShortVersionString: "0.1.0"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.Safari.web-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SafariWebExtensionHandler
+    postBuildScripts:
+      - name: Copy web extension resources
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SRC="${SRCROOT}/../extension/dist"
+          if [ ! -d "$SRC" ]; then
+            echo "error: extension/dist missing - run 'make ext' first" >&2
+            exit 1
+          fi
+          DEST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          mkdir -p "$DEST"
+          rsync -a "$SRC"/ "$DEST"/
+packages:
+  SerialCore:
+    path: SerialCore
+schemes:
+  WebSerial:
+    build:
+      targets:
+        WebSerial: all
