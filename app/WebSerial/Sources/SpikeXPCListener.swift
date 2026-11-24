@@ -53,15 +53,44 @@ final class SpikeXPCListener: NSObject, NSXPCListenerDelegate, @unchecked Sendab
 
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("io.burns.webserial.spike.push"), object: nil, queue: .main
-        ) { _ in
-            let stamp = Date().timeIntervalSince1970 * 1000
+        ) { note in
+            if let bench = note.userInfo?["bench"] as? String, bench.hasPrefix("flood:") {
+                Self.flood(spec: bench)
+                return
+            }
+            var info: [String: Any] = ["sentAt": Date().timeIntervalSince1970 * 1000]
+            if let bench = note.userInfo?["bench"] as? String { info["bench"] = bench }
             SFSafariApplication.dispatchMessage(
                 withName: "spike-push", toExtensionWithIdentifier: "io.burns.WebSerialExtension",
-                userInfo: ["sentAt": stamp]
+                userInfo: info
             ) { error in
                 log.notice("spike push dispatched error=\(String(describing: error), privacy: .public)")
             }
         }
+    }
+
+    /// "flood:<bytes>:<count>": sends count chunks back to back, each after the previous dispatch completes.
+    private static func flood(spec: String) {
+        let parts = spec.split(separator: ":")
+        guard parts.count == 3, let size = Int(parts[1]), let count = Int(parts[2]), count > 0 else {
+            log.error("spike bad flood spec \(spec, privacy: .public)")
+            return
+        }
+        let chunk = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }).base64EncodedString()
+        @Sendable func send(_ i: Int) {
+            guard i < count else { return }
+            let info: [String: Any] = ["flood": "\(i)/\(count)", "data": chunk, "sentAt": Date().timeIntervalSince1970 * 1000]
+            SFSafariApplication.dispatchMessage(
+                withName: "spike-flood", toExtensionWithIdentifier: "io.burns.WebSerialExtension", userInfo: info
+            ) { error in
+                if let error {
+                    log.error("spike flood \(i) failed: \(String(describing: error), privacy: .public)")
+                    return
+                }
+                send(i + 1)
+            }
+        }
+        send(0)
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {

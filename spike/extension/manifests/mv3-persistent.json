@@ -23,5 +23,8 @@
       "background.js"
     ],
     "persistent": true
+  },
+  "action": {
+    "default_title": "WebSerial spike"
   }
 }

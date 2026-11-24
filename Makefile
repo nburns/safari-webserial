@@ -2,7 +2,7 @@ XCODEPROJ := app/WebSerial.xcodeproj
 NOTARY_PROFILE ?= hister-safari-notary
 RELEASE_APP := build/DerivedData/Build/Products/Release/WebSerial.app
 
-.PHONY: all ext generate build build-unsigned release notarize test clean
+.PHONY: all ext generate build build-unsigned release release-app notarize notarize-app test clean
 
 all: build
 
@@ -19,9 +19,16 @@ build-unsigned: generate
 	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug CODE_SIGNING_ALLOWED=NO build
 
 release: generate
+	$(MAKE) release-app
+
+# Builds from whatever is in extension/dist; spike/install-variant.sh overlays it first.
+release-app:
 	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Release -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS=--timestamp CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO build
 
 notarize: release
+	$(MAKE) notarize-app
+
+notarize-app:
 	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(RELEASE_APP)"
 
 test:

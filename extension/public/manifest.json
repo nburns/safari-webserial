@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Web Serial API for Safari, bridged to serial hardware by the WebSerial host app.",
   "background": {
-    "scripts": ["background.js"]
+    "service_worker": "background.js"
   },
   "content_scripts": [
     {

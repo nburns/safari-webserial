@@ -91,6 +91,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         switch message?["op"] as? String {
         case "info":
             reply([:])
+        case "log":
+            log.notice("spike ext-log pid=\(getpid()) count=\(count) \(message?["data"] as? String ?? "", privacy: .public)")
+            reply([:])
+        case "sleep":
+            // Long-poll probe: does Safari keep a native request (and its port) open while the reply is pending?
+            let ms = Int(message?["data"] as? String ?? "") ?? 0
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(ms)) { reply(["slept": ms]) }
         case "local":
             reply(["data": message?["data"] as? String ?? ""])
         case "xpc":

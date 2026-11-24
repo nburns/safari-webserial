@@ -12,6 +12,8 @@ function bg() {
   return port;
 }
 
+document.documentElement.dataset.wsSpikeContent = String(Date.now());
+
 window.addEventListener("message", (e) => {
   if (e.source !== window || !e.data || e.data.src !== "ws-spike-page") return;
   bg().postMessage(e.data.req);

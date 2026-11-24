@@ -31,4 +31,4 @@ Alternatives rejected:
 - The agent is spawned with no RunAtLoad/KeepAlive, so it runs only when Safari needs it; the app may quit itself when idle and launchd will respawn it.
 - The relay (M5) must tolerate up to ~10 s of launchd throttling after a crash-on-start and should not treat the first failed lookup as fatal.
 - XPC hop cost is negligible (measured with the stand-in client, 1000 sequential echoes each): 64 B p50 0.03 ms; 64 KB p50 0.08 ms / p99 0.17 ms (~800 MB/s each way); 1 MB p50 0.20 ms. Confirms ADR 0001's assumption that the native-messaging hop dominates.
-- Not yet confirmed from inside Safari's appex process (blocked on the extension being enabled in Safari; tracked with the M0 measurement item).
+- Confirmed from inside Safari's appex process: the Safari-hosted, sandboxed appex reached the launchd-vended service and passed the code-signing requirement (ADR 0004) on every full-chain measurement in ADR 0006.

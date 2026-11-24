@@ -14,7 +14,7 @@ Safari does not implement Web Serial and WebKit's position is opposed. This proj
 │    ↕ postMessage, nonce-keyed channel   │    │  Grants store (per-origin, revocable)        │
 │  content script (isolated world)        │    │  SerialCore: IOKit enumeration,              │
 │    ↕ browser.runtime Port               │    │    POSIX/termios I/O                         │
-│  background page                        │    └──────────────────▲───────────────────────────┘
+│  background service worker              │    └──────────────────▲───────────────────────────┘
 │    ↕ connectNative Port (JSON+base64)   │                       │ XPC (app-group Mach service)
 │  appex: SafariWebExtensionHandler ──────┼───────────────────────┘
 │  (sandboxed, thin relay only)           │
