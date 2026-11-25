@@ -10,8 +10,13 @@ export function chunkLimit(maxChunkBytes: number, credit: number): number {
 export class OutboundBytes {
   private chunks: Uint8Array[] = [];
   private headSkip = 0;
-  private _acked = 0;
+  private _acked: number;
   private _queued = 0;
+
+  /** `base`: stream offset of the first byte this queue will hold. */
+  constructor(base = 0) {
+    this._acked = base;
+  }
 
   /** Offset of the first byte the peer has not accepted. */
   get ackedOffset(): number {

@@ -60,6 +60,21 @@ public actor BridgeService {
         }
     }
 
+    /// Any number of parked requests, all woken together (serial.watch: one per page of an origin).
+    private final class WaitGroup {
+        var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
+
+        func wake() {
+            let all = waiters.values
+            waiters.removeAll()
+            for continuation in all { continuation.resume() }
+        }
+
+        func wake(_ token: UInt64) {
+            waiters.removeValue(forKey: token)?.resume()
+        }
+    }
+
     private final class Slot {
         var token: UInt64 = 0
         var continuation: CheckedContinuation<Void, Never>?
@@ -81,6 +96,14 @@ public actor BridgeService {
         var txInFlight = 0
         var txFailure: BridgeError?
         var txTail: Task<Void, Never>?
+        /// Bumped by flushOutput: queued writes of an older generation are dropped, not sent.
+        var txGeneration = 0
+        /// Every byte before this offset has been transmitted (tcdrain returned after it was queued).
+        var drainedThrough = 0
+        var draining: (through: Int, task: Task<Void, Never>)?
+        var drainFailure: BridgeError?
+        let drainers = Slot()
+        var rxMarks = ReceiveMarks()
 
         init(grant: PortID, port: SerialPort, token: UInt64) {
             self.grant = grant
@@ -152,6 +175,13 @@ public actor BridgeService {
     /// The device the user picked for a grant, by registry ID: tells apart devices that share an identity
     /// (a vendor serial number reused on every unit). Not persisted.
     private var chosenDevice: [PortID: UInt64] = [:]
+    /// serial.watch requests parked until an origin's available ports change.
+    private let watchers = WaitGroup()
+    /// How many times each device identity has (re)appeared since the service started watching hotplug;
+    /// tells a page that a port it saw went away and came back (docs/protocol.md, "Events").
+    private var deviceEpochs: [DeviceIdentity: Int] = [:]
+    private var presentDevices: Set<DeviceIdentity> = []
+    private var deviceObserver: UUID?
 
     public init(limits: Limits = Limits(), environment: Environment = .inert()) {
         self.limits = limits
@@ -207,6 +237,7 @@ public actor BridgeService {
             finishChoice(key, .cancelled)
         }
         for port in closing { await port.close() }
+        watchers.wake()
     }
 
     // MARK: Dispatch
@@ -235,10 +266,11 @@ public actor BridgeService {
                 return try await serialWrite(stream, link, offset: offset, data: data, waitMs: waitMs)
             }
             return try await write(stream, offset: offset, data: data, waitMs: waitMs)
-        case let .streamRead(origin, id, offset, maxBytes, waitMs):
+        case let .streamRead(origin, id, offset, maxBytes, waitMs, errorsSeen):
             let stream = try lookup(Key(origin: origin, stream: id))
             if let link = stream.serial {
-                return try await serialRead(stream, link, offset: offset, maxBytes: maxBytes, waitMs: waitMs)
+                return try await serialRead(
+                    stream, link, offset: offset, maxBytes: maxBytes, waitMs: waitMs, errorsSeen: errorsSeen)
             }
             return try await read(stream, offset: offset, maxBytes: maxBytes, waitMs: waitMs)
         case let .streamClose(origin, id):
@@ -250,6 +282,14 @@ public actor BridgeService {
             return try await requestPort(ChoiceKey(origin: origin, request: request), filters: filters, waitMs: waitMs)
         case let .getPorts(origin):
             return ["ports": availablePorts(origin: origin)]
+        case let .watch(origin, known, waitMs):
+            return ["ports": await watch(origin: origin, known: known, waitMs: waitMs)]
+        case let .portFlushInput(origin, id):
+            return try await flushInput(origin: origin, id)
+        case let .portFlushOutput(origin, id, offset):
+            return try await flushOutput(origin: origin, id, offset: offset)
+        case let .portDrain(origin, id, offset, waitMs):
+            return try await drain(origin: origin, id, offset: offset, waitMs: waitMs)
         case let .forget(origin, id):
             try await forget(origin: origin, id)
             return [:]
@@ -458,6 +498,7 @@ public actor BridgeService {
         }
         choice.finishedAt = clock.now
         choice.waiters.wake()
+        watchers.wake()
     }
 
     private func forget(origin: String, _ id: PortID) async throws(BridgeError) {
@@ -626,48 +667,70 @@ public actor BridgeService {
             if stream.closed { throw stream.closeReason }
             if let failure = link.txFailure { throw failure }
         }
-        let fresh = data.dropFirst(link.txEnd - offset)
-        let accepted = Data(fresh.prefix(max(0, limits.serialWriteWindow - link.txInFlight)))
+        // Re-read the cursor: a flushOutput while this write was held may have moved it past these bytes.
+        let fresh = data.dropFirst(max(0, min(data.count, link.txEnd - offset)))
+        let accepted = offset + data.count > link.txEnd
+            ? Data(fresh.prefix(max(0, limits.serialWriteWindow - link.txInFlight))) : Data()
         if !accepted.isEmpty {
             link.txEnd += accepted.count
             link.txInFlight += accepted.count
             let previous = link.txTail
             let port = link.port
             let token = link.token
+            let generation = link.txGeneration
             link.txTail = Task { [weak self] in
                 await previous?.value
                 var failure: SerialError?
-                do throws(SerialError) {
-                    try await port.write(accepted)
-                } catch {
-                    failure = error
+                if await self?.isCurrent(token: token, generation: generation) == true {
+                    do throws(SerialError) {
+                        try await port.write(accepted)
+                    } catch {
+                        failure = error
+                    }
                 }
-                await self?.serialWritten(token: token, count: accepted.count, failure: failure)
+                await self?.serialWritten(token: token, generation: generation, count: accepted.count, failure: failure)
             }
         }
         return ["offset": link.txEnd, "credit": limits.serialWriteWindow - link.txInFlight]
     }
 
-    private func serialWritten(token: UInt64, count: Int, failure: SerialError?) {
-        guard let stream = streams.values.first(where: { $0.serial?.token == token }), let link = stream.serial else { return }
+    private func link(token: UInt64) -> (stream: Stream, link: SerialLink)? {
+        guard let stream = streams.values.first(where: { $0.serial?.token == token }), let link = stream.serial else { return nil }
+        return (stream, link)
+    }
+
+    private func isCurrent(token: UInt64, generation: Int) -> Bool {
+        link(token: token)?.link.txGeneration == generation
+    }
+
+    private func serialWritten(token: UInt64, generation: Int, count: Int, failure: SerialError?) {
+        guard let (stream, link) = link(token: token) else { return }
         link.txInFlight -= count
-        if let failure, link.txFailure == nil { link.txFailure = Self.bridgeError(failure) }
+        // Writes cut short by flushOutput end with AbortError; that is the discard working, not a failure.
+        if let failure, generation == link.txGeneration, link.txFailure == nil { link.txFailure = Self.bridgeError(failure) }
         stream.writers.wake()
     }
 
     /// Serves bytes the reader has not acknowledged; when there are none, pulls from the device, holding up
-    /// to the wait time. Non-fatal receive errors are reported once, at their position (M4 makes them
-    /// resend-safe).
-    private func serialRead(_ stream: Stream, _ link: SerialLink, offset: Int, maxBytes: Int, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+    /// to the wait time. A non-fatal receive error is kept at its position until the reader acknowledges it
+    /// (`errorsSeen`), so a re-read after a lost reply sees it again; a fatal one is replied as an error.
+    private func serialRead(
+        _ stream: Stream, _ link: SerialLink, offset: Int, maxBytes: Int, waitMs: Int, errorsSeen: Int
+    ) async throws(BridgeError) -> [String: any Sendable] {
         guard try stream.bytes.acknowledge(through: offset) else {
             return ["offset": offset, "data": ""]
         }
+        link.rxMarks.acknowledge(through: errorsSeen)
         let limit = min(maxBytes, limits.maxChunkBytes)
-        if stream.bytes.available(from: offset) == 0 {
+        if stream.bytes.available(from: offset) == 0, link.rxMarks.next(after: errorsSeen) == nil {
             let ms = min(waitMs, limits.maxWaitMs)
             let result: SerialPort.ReadResult
             do {
                 result = try await link.port.read(maxBytes: min(limit, stream.bytes.credit), timeout: .milliseconds(ms))
+            } catch where error.isNonFatalReceiveError {
+                if stream.closed { throw stream.closeReason }
+                link.rxMarks.add(Self.bridgeError(error), at: stream.bytes.end)
+                result = .noData
             } catch {
                 if stream.closed { throw stream.closeReason }
                 throw Self.bridgeError(error)
@@ -678,9 +741,172 @@ public actor BridgeService {
                 _ = try stream.bytes.write(offset: stream.bytes.end, data: bytes)
             }
         }
-        return ["offset": offset, "data": stream.bytes.read(from: offset, max: limit).base64EncodedString()]
+        var reply: [String: any Sendable] = ["offset": offset]
+        if let mark = link.rxMarks.next(after: errorsSeen) {
+            let data = stream.bytes.read(from: offset, max: min(limit, max(0, mark.offset - offset)))
+            reply["data"] = data.base64EncodedString()
+            if offset + data.count >= mark.offset {
+                let receiveError: [String: any Sendable] = [
+                    "name": mark.error.name.rawValue, "message": mark.error.message, "index": mark.index,
+                ]
+                reply["receiveError"] = receiveError
+            }
+        } else {
+            reply["data"] = stream.bytes.read(from: offset, max: limit).base64EncodedString()
+        }
+        return reply
     }
 
+    /// `readable.cancel()`: drops everything received and not yet read, receive errors included. The reply
+    /// is where the reader continues; a stale read from before it gets an empty reply.
+    private func flushInput(origin: String, _ id: PortID) async throws(BridgeError) -> [String: any Sendable] {
+        let link = try openLink(origin: origin, id)
+        guard let key = connections[id], let stream = streams[key] else { throw BridgeError(.invalidStateError, "port is not open") }
+        do {
+            try await link.port.discardInput()
+        } catch {
+            // A disconnected port has nothing left to discard in the OS; the app-side copy still goes.
+            if !stream.closed, error.kind != .network { throw Self.bridgeError(error) }
+        }
+        if stream.closed { throw stream.closeReason }
+        let end = stream.bytes.end
+        _ = try stream.bytes.acknowledge(through: end)
+        let errorsSeen = link.rxMarks.discardAll()
+        return ["offset": end, "errorsSeen": errorsSeen]
+    }
+
+    /// `writable.abort()`: drops output not yet transmitted and moves the write cursor to at least `offset`,
+    /// so a held or resent write of the discarded bytes is a duplicate and never reaches the device.
+    private func flushOutput(origin: String, _ id: PortID, offset: Int) async throws(BridgeError) -> [String: any Sendable] {
+        let link = try openLink(origin: origin, id)
+        link.txGeneration += 1
+        link.txEnd = max(link.txEnd, offset)
+        link.txFailure = nil
+        let tail = link.txTail
+        await discardOutput(link)
+        // A write that passed its generation check just before the bump may have reached the port after the
+        // first discard; once the queue has settled, a second discard catches it.
+        await tail?.value
+        await discardOutput(link)
+        if let key = connections[id], let stream = streams[key] { stream.writers.wake() }
+        return ["offset": link.txEnd]
+    }
+
+    private func discardOutput(_ link: SerialLink) async {
+        do {
+            try await link.port.discardOutput()
+        } catch {
+            log.notice("discarding output failed: \(error.description, privacy: .public)")
+        }
+    }
+
+    /// `writable.close()`: held until every byte before `offset` has been written and transmitted.
+    private func drain(origin: String, _ id: PortID, offset: Int, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+        let link = try openLink(origin: origin, id)
+        guard offset <= link.txEnd else {
+            throw BridgeError(.invalidStateError, "drain at \(offset) is past stream end \(link.txEnd)")
+        }
+        if link.drainedThrough >= offset { return ["drained": true] }
+        if let failure = link.txFailure ?? link.drainFailure { throw failure }
+        if link.draining == nil || link.draining!.through < offset {
+            let through = link.txEnd
+            let tail = link.txTail
+            let port = link.port
+            let token = link.token
+            link.draining = (through, Task { [weak self] in
+                await tail?.value
+                var failure: SerialError?
+                do throws(SerialError) {
+                    try await port.drain()
+                } catch {
+                    failure = error
+                }
+                await self?.drained(token: token, through: through, failure: failure)
+            })
+        }
+        await wait(on: link.drainers, ms: waitMs)
+        if let key = connections[id], let stream = streams[key], stream.closed { throw stream.closeReason }
+        if link.drainedThrough >= offset { return ["drained": true] }
+        if let failure = link.txFailure ?? link.drainFailure { throw failure }
+        return ["drained": false]
+    }
+
+    private func drained(token: UInt64, through: Int, failure: SerialError?) {
+        guard let (_, link) = link(token: token) else { return }
+        if link.draining?.through == through { link.draining = nil }
+        if let failure, failure.kind != .abort {
+            link.drainFailure = Self.bridgeError(failure)
+        } else if failure == nil {
+            link.drainedThrough = max(link.drainedThrough, through)
+        }
+        link.drainers.wake()
+    }
+
+    // MARK: Hotplug events
+
+    /// Every port granted to the origin, with whether its device is present and its device epoch: what
+    /// serial.watch compares and replies. Lists only the origin's own grants, never other devices.
+    private func watchedPorts(origin: String) -> [PortID: (entry: [String: any Sendable], state: WatchedState)] {
+        let present = Set(env.devices.devices.map(\.id))
+        var out: [PortID: (entry: [String: any Sendable], state: WatchedState)] = [:]
+        for grant in env.grants.grants(origin: origin) {
+            let state = WatchedState(epoch: deviceEpochs[grant.device] ?? 0, connected: present.contains(grant.device))
+            var entry = Self.portEntry(grant)
+            entry["epoch"] = state.epoch
+            entry["connected"] = state.connected
+            out[grant.id] = (entry, state)
+        }
+        return out
+    }
+
+    private func watch(origin: String, known: [PortID: WatchedState], waitMs: Int) async -> [[String: any Sendable]] {
+        observeDevices()
+        // Any device or grant change wakes every watcher; one whose origin's list is unchanged waits on, so
+        // an origin cannot observe hotplug of devices it holds no grant for.
+        let deadline = clock.now + .milliseconds(min(waitMs, limits.maxWaitMs))
+        var current = watchedPorts(origin: origin)
+        while current.mapValues(\.state) == known {
+            let ms = Self.milliseconds(deadline - clock.now)
+            guard ms > 0 else { break }
+            await wait(on: watchers, ms: ms)
+            current = watchedPorts(origin: origin)
+        }
+        return current.values.map(\.entry)
+    }
+
+    private func observeDevices() {
+        guard deviceObserver == nil else { return }
+        presentDevices = Set(env.devices.devices.map(\.id))
+        deviceObserver = env.devices.addObserver { [weak self] in
+            Task { await self?.devicesChanged() }
+        }
+    }
+
+    private func devicesChanged() {
+        let present = Set(env.devices.devices.map(\.id))
+        for identity in present.subtracting(presentDevices) { deviceEpochs[identity, default: 0] += 1 }
+        presentDevices = present
+        watchers.wake()
+    }
+
+    /// Parks the caller until the group is woken or `ms` elapses.
+    private func wait(on group: WaitGroup, ms: Int) async {
+        let ms = min(ms, limits.maxWaitMs)
+        guard ms > 0 else { return }
+        let token = nextToken
+        nextToken += 1
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            group.waiters[token] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(ms), tolerance: .milliseconds(50))
+                await self?.expireWatcher(token)
+            }
+        }
+    }
+
+    private func expireWatcher(_ token: UInt64) {
+        watchers.wake(token)
+    }
     /// Parks the caller until woken or `ms` elapses. A newer waiter on the same slot supersedes (wakes) the
     /// older one, so a resent request never leaves its predecessor parked.
     private func wait(on slot: Slot, ms: Int) async {

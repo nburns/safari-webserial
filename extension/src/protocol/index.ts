@@ -18,7 +18,7 @@ import {
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -34,6 +34,9 @@ export const MAX_CALLS_IN_FLIGHT = 64;
 
 /** Most filters one requestPort may carry (the app enforces the same). */
 export const MAX_FILTERS = 64;
+
+/** Most ports one serial.watch may list as known (the app enforces the same). */
+export const MAX_KNOWN_PORTS = 256;
 
 /** runtime.Port name used between content scripts and the background. */
 export const CONTENT_PORT_NAME = "webserial";
@@ -60,6 +63,10 @@ export const ERROR_NAMES = [
   "TimeoutError",
 ] as const;
 export type ErrorName = (typeof ERROR_NAMES)[number];
+
+/** Non-fatal receive errors: the readable errors, a new one continues after it (spec "readable attribute"). */
+export const RECEIVE_ERROR_NAMES = ["BreakError", "FramingError", "ParityError", "BufferOverrunError"] as const;
+export type ReceiveErrorName = (typeof RECEIVE_ERROR_NAMES)[number];
 
 export interface WireError {
   name: ErrorName;
@@ -120,9 +127,16 @@ const sharedSchemas = {
     object({ stream: streamId, offset, data, waitMs }),
     object({ offset, credit: byteCount }),
   ),
+  // errorsSeen: index of the last receive error the reader consumed (docs/protocol.md, "Receive errors").
   "stream.read": schema(
-    object({ stream: streamId, offset, maxBytes: integer(1, MAX_DATA_BYTES), waitMs }),
-    object({ offset, data }),
+    object({ stream: streamId, offset, maxBytes: integer(1, MAX_DATA_BYTES), waitMs, errorsSeen: optional(integer(0, MAX_ID)) }),
+    object({
+      offset,
+      data,
+      receiveError: optional(
+        object({ name: oneOf(RECEIVE_ERROR_NAMES), message: string(/^[^]*$/, 1000), index: integer(1, MAX_ID) }),
+      ),
+    }),
   ),
   "stream.close": schema(object({ stream: streamId }), object({})),
 };
@@ -133,6 +147,10 @@ const portFilter = object({ usbVendorId: u16, usbProductId: optional(u16) });
 // SerialPortInfo: what getInfo() reveals, USB vendor and product id only.
 const portInfo = object({ usbVendorId: optional(u16), usbProductId: optional(u16) });
 const portEntry = object({ port: portId, info: portInfo });
+// Every port granted to the origin, present or not; epoch counts how often its device came back since the app
+// started watching (docs/protocol.md, "Events").
+const epoch = integer(0, MAX_ID);
+const watchedPort = object({ port: portId, info: portInfo, epoch, connected: boolean() });
 
 const pendingChoice = object({ status: literal("pending") });
 const grantedChoice = object({ status: literal("granted"), port: portId, info: portInfo });
@@ -147,6 +165,11 @@ const portSchemas = {
     requestPortResult,
   ),
   "serial.getPorts": schema(object({}), object({ ports: array(portEntry, 4096) })),
+  // Held until the origin's available ports differ from `known`.
+  "serial.watch": schema(
+    object({ known: array(object({ port: portId, epoch, connected: boolean() }), MAX_KNOWN_PORTS), waitMs }),
+    object({ ports: array(watchedPort, 4096) }),
+  ),
   "port.forget": schema(object({ port: portId }), object({})),
   "port.open": schema(
     object({
@@ -169,6 +192,12 @@ const portSchemas = {
     object({ port: portId }),
     object({ dataCarrierDetect: flag, clearToSend: flag, ringIndicator: flag, dataSetReady: flag }),
   ),
+  // readable.cancel(): the reply is where the reader continues.
+  "port.flushInput": schema(object({ port: portId }), object({ offset, errorsSeen: integer(0, MAX_ID) })),
+  // writable.abort(): bytes before `offset` the app has not taken are never sent.
+  "port.flushOutput": schema(object({ port: portId, offset }), object({ offset })),
+  // writable.close(): held until every byte before `offset` was transmitted.
+  "port.drain": schema(object({ port: portId, offset, waitMs }), object({ drained: flag })),
 };
 
 const negotiated = object({ maxChunkBytes: integer(1, MAX_DATA_BYTES), maxWaitMs: waitMs });
@@ -341,7 +370,12 @@ export const BASE_TIMEOUT_MS = 5000;
 /** Per-attempt native timeout: held requests add their hold time, big payloads add transfer time. */
 export function timeoutFor(type: CallType | NativeType | UiType, body: unknown): number {
   const b = body as { waitMs?: number; data?: string };
-  const held = type === "stream.read" || type === "stream.write" || type === "serial.requestPort";
+  const held =
+    type === "stream.read" ||
+    type === "stream.write" ||
+    type === "serial.requestPort" ||
+    type === "serial.watch" ||
+    type === "port.drain";
   const wait = held ? (b.waitMs ?? 0) : 0;
   // ~1 ms per 1000 base64 chars: well under the ~3 MB/s observed for 32 MiB echoes (ADR 0007).
   const transfer = typeof b.data === "string" ? Math.floor(b.data.length / 1000) : 0;

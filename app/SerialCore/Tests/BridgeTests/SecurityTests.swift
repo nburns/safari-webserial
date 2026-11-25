@@ -639,3 +639,138 @@ extension SerialPort {
     }
 }
 
+
+// MARK: Protocol v4: receive errors, flushes, drain, hotplug watch
+
+@Suite struct ReceiveErrorMarks {
+    @Test func errorsStayUntilAcknowledgedAndKeepTheirOrder() {
+        var marks = ReceiveMarks()
+        marks.add(BridgeError(.parityError, "p"), at: 4)
+        marks.add(BridgeError(.breakError, "b"), at: 4)
+        marks.add(BridgeError(.framingError, "f"), at: 9)
+        #expect(marks.next(after: 0)?.index == 1)
+        // Re-reading without acknowledging (a lost reply) sees the same error again.
+        #expect(marks.next(after: 0)?.error.name == .parityError)
+        #expect(marks.next(after: 1)?.error.name == .breakError)
+        marks.acknowledge(through: 2)
+        #expect(marks.marks.map(\.index) == [3])
+        #expect(marks.next(after: 2)?.offset == 9)
+        #expect(marks.discardAll() == 3)
+        #expect(marks.next(after: 0) == nil)
+    }
+}
+
+@Suite struct PortStreamControl {
+    @Test func flushInputDropsUnreadBytesAndMovesTheReader() async throws {
+        guard PTYPair.isAvailable else { return }
+        let pty = try PTYPair()
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
+        let port = try #require(granted(await h.requestPort()))
+        #expect(await h.open(port).errorName == nil)
+        let far = try await peer(pty.second)
+        defer { Task { await far.close() } }
+
+        try await far.write(Data([1, 2, 3, 4]))
+        #expect(bytes(await h.read(waitMs: 1000).body).count > 0)
+        let flushed = await h.send("port.flushInput", ["port": port])
+        let offset = try #require(flushed.body?["offset"] as? Int)
+        #expect(flushed.body?["errorsSeen"] as? Int == 0)
+        #expect(bytes(await h.read(offset: 0, waitMs: 50).body) == [], "a stale read from before the flush gets nothing")
+        try await far.write(Data([9]))
+        #expect(bytes(await h.read(offset: offset, waitMs: 1000).body) == [9])
+        _ = await h.send("port.close", ["port": port])
+    }
+
+    @Test func flushOutputMakesHeldAndResentWritesDuplicates() async throws {
+        guard PTYPair.isAvailable else { return }
+        let pty = try PTYPair()
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
+        let port = try #require(granted(await h.requestPort()))
+        #expect(await h.open(port).errorName == nil)
+        let far = try await peer(pty.second)
+        defer { Task { await far.close() } }
+
+        // The page queued 10 bytes it never managed to send, then aborted: the cursor moves past them.
+        let flushed = await h.send("port.flushOutput", ["port": port, "offset": 10])
+        #expect(flushed.body?["offset"] as? Int == 10)
+        let stale = await h.send("stream.write", ["stream": hexID("e"), "offset": 0, "data": b64([1, 2, 3]), "waitMs": 0])
+        #expect(stale.body?["offset"] as? Int == 10)
+        let fresh = await h.send("stream.write", ["stream": hexID("e"), "offset": 10, "data": b64([7, 8]), "waitMs": 0])
+        #expect(fresh.body?["offset"] as? Int == 12)
+        #expect(Array(try await far.readAll(2)) == [7, 8])
+        #expect(try await far.readAll(1, timeout: .milliseconds(200)).isEmpty, "discarded bytes reached the device")
+
+        let drained = await h.send("port.drain", ["port": port, "offset": 12, "waitMs": 2000])
+        #expect(drained.body?["drained"] as? Bool == true)
+        #expect(await h.send("port.drain", ["port": port, "offset": 13, "waitMs": 0]).errorName == "InvalidStateError")
+        _ = await h.send("port.close", ["port": port])
+    }
+
+    @Test func drainNeedsAnOpenPort() async {
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let port = granted(await h.requestPort())!
+        #expect(await h.send("port.drain", ["port": port, "offset": 0, "waitMs": 0]).errorName == "InvalidStateError")
+        #expect(await h.send("port.flushInput", ["port": port]).errorName == "InvalidStateError")
+        #expect(await h.send("port.flushOutput", ["port": port, "offset": 0]).errorName == "InvalidStateError")
+    }
+}
+
+@Suite struct HotplugWatch {
+    private func watch(_ h: Harness, known: [[String: Any]], waitMs: Int, origin: String = originA) async -> [[String: Any]]? {
+        (await h.send("serial.watch", origin: origin, ["known": known, "waitMs": waitMs])).body?["ports"] as? [[String: Any]]
+    }
+
+    @Test func answersAtOnceWhenThePageIsBehind() async {
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let port = granted(await h.requestPort())!
+        let ports = await watch(h, known: [], waitMs: 5000)
+        #expect(ports?.count == 1)
+        #expect(ports?.first?["port"] as? String == port)
+        #expect(ports?.first?["epoch"] as? Int == 0)
+    }
+
+    @Test func heldUntilAGrantedDeviceGoesAndComesBack() async throws {
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let port = granted(await h.requestPort())!
+        let known: [[String: Any]] = [["port": port, "epoch": 0, "connected": true]]
+        // Nothing changed: held for the whole wait, then the unchanged list.
+        let start = ContinuousClock.now
+        #expect(await watch(h, known: known, waitMs: 200)?.count == 1)
+        #expect(ContinuousClock.now - start >= .milliseconds(150))
+
+        async let unplugged = watch(h, known: known, waitMs: 5000)
+        try await Task.sleep(for: .milliseconds(50))
+        h.devices.set([])
+        let gone = await unplugged
+        #expect(gone?.count == 1, "absent grants stay listed, so a later plug-in is a connect")
+        #expect(gone?.first?["connected"] as? Bool == false)
+
+        async let replugged = watch(h, known: [["port": port, "epoch": 0, "connected": false]], waitMs: 5000)
+        try await Task.sleep(for: .milliseconds(50))
+        h.devices.set([usbDevice("/dev/cu.x", registryID: 2)])
+        let back = await replugged
+        #expect(back?.first?["port"] as? String == port)
+        #expect(back?.first?["epoch"] as? Int == 1, "a replug is a new epoch")
+        #expect(back?.first?["connected"] as? Bool == true)
+    }
+
+    @Test func otherDevicesAndOriginsDoNotWakeIt() async throws {
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let port = granted(await h.requestPort())!
+        let known: [[String: Any]] = [["port": port, "epoch": 0, "connected": true]]
+        async let held = watch(h, known: known, waitMs: 300)
+        try await Task.sleep(for: .milliseconds(50))
+        // An unrelated device plugs in: the origin's own list is unchanged, so it learns nothing.
+        h.devices.set([usbDevice("/dev/cu.x", registryID: 1), usbDevice("/dev/cu.y", registryID: 3, vendor: 0x1A86, serial: "Z")])
+        let start = ContinuousClock.now
+        #expect(await held?.count == 1)
+        #expect(ContinuousClock.now - start >= .milliseconds(150), "an unrelated device ended the hold early")
+        #expect(await watch(h, known: [], waitMs: 0, origin: originB)?.isEmpty == true)
+    }
+
+    @Test func rejectsDuplicateKnownPorts() async {
+        let h = Harness()
+        let entry: [String: Any] = ["port": hexID("1"), "epoch": 0, "connected": true]
+        #expect(await h.send("serial.watch", ["known": [entry, entry], "waitMs": 0]).errorName == "DataError")
+    }
+}

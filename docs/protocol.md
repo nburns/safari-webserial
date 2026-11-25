@@ -1,6 +1,6 @@
 # Bridge protocol
 
-Version 3 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
+Version 4 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
 
 ```
 page world (polyfill)  ──MessagePort──  content script  ──runtime.Port──  background
@@ -69,7 +69,7 @@ reply    {v: 3, id, type: "result", body}
 | `echo` | both | `{data}` | `{data}` (same bytes) |
 | `loopback.open` | both | `{stream}` | `{credit}` |
 | `stream.write` | both | `{stream, offset, data, waitMs}` | `{offset, credit}` |
-| `stream.read` | both | `{stream, offset, maxBytes, waitMs}` | `{offset, data}` |
+| `stream.read` | both | `{stream, offset, maxBytes, waitMs, errorsSeen?}` | `{offset, data, receiveError?: {name, message, index}}` |
 | `stream.close` | both | `{stream}` | `{}` |
 | `serial.requestPort` | both | `{request, filters: [{usbVendorId, usbProductId?}], waitMs}` | `{status: "pending"}` or `{status: "granted", port, info}` |
 | `serial.getPorts` | both | `{}` | `{ports: [{port, info}]}` |
@@ -78,6 +78,10 @@ reply    {v: 3, id, type: "result", body}
 | `port.close` | both | `{port}` | `{}` |
 | `port.setSignals` | both | `{port, dataTerminalReady?, requestToSend?, break?}` (at least one) | `{}` |
 | `port.getSignals` | both | `{port}` | `{dataCarrierDetect, clearToSend, ringIndicator, dataSetReady}` |
+| `port.flushInput` | both | `{port}` | `{offset, errorsSeen}` |
+| `port.flushOutput` | both | `{port, offset}` | `{offset}` |
+| `port.drain` | both | `{port, offset, waitMs}` | `{drained}` |
+| `serial.watch` | both | `{known: [{port, epoch, connected}] (at most 256), waitMs}` | `{ports: [{port, info, epoch, connected}]}` |
 
 `info` is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). `config` is the background's own request (no `origin`) and cannot be called from a page. The `ui.*` types are below.
 
@@ -115,7 +119,9 @@ The full model is in ADR 0009.
 - **getPorts** lists the origin's grants whose device is plugged in (spec "available" ports), nothing else.
 - **open/close.** `port.open` opens the device exclusively with the given options (all explicit; the polyfill applies spec defaults) behind the stream id `stream`: `stream.write` sends to the device, `stream.read` returns what it received, with the offset rules below. A resend of a successful open with the same `stream` succeeds again; any other second open is `InvalidStateError`. An unplugged device or an OS failure is `NetworkError`. `port.close` is idempotent; `stream.close` on a port's stream is `InvalidStateError`. Writes are accepted up to a 64 KiB window of bytes not yet in the kernel (`credit`); a device write failure is reported by the next write.
 - **Revocation.** Revoking a grant (`ui.revoke`, `port.forget`, removing an insecure-origin exception, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
-- **M4 gaps.** Non-fatal receive errors (`BreakError`, `FramingError`, `ParityError`, `BufferOverrunError`) are replied once at their position; a lost reply loses the error. M4 makes them resend-safe alongside the polyfill's stream semantics.
+- **Receive errors** (`BreakError`, `FramingError`, `ParityError`, `BufferOverrunError`) are non-fatal and resend-safe. The app records each as a mark at the stream offset where it occurred, numbered from 1 per stream. A `stream.read` reply stops at the first mark the reader has not acknowledged and, once the reader's `offset` reaches it, carries it as `receiveError` with its `index`. The reader acknowledges marks with `errorsSeen` (the highest index it has delivered, default 0) on its next read; a lost reply is recovered by re-reading with the same `offset` and `errorsSeen`. Device loss is still a fatal `NetworkError` reply.
+- **Flush and drain.** `port.flushInput` discards everything received and not yet read, including unacknowledged receive marks, and returns the read cursor and mark index to resume from. `port.flushOutput` discards everything written and not yet transmitted; `offset` is the end of everything the page ever queued, so bytes up to it that arrive later (a resend in flight) are duplicates and never reach the device. It returns the new write cursor. `port.drain` is held (like a read) until every byte before `offset` has been transmitted, answering `{drained: true}`, or `{drained: false}` when the hold expires; `offset` past the write cursor is `InvalidStateError`.
+- **Hotplug** (`serial.watch`). Lists every grant of the origin, plugged in or not, with `connected` and an `epoch` that counts how many times the device came back after being seen absent (by this app run). The request is held until the list differs from `known` (the page's last answer) or the hold expires, so the page learns of connects and disconnects without polling and without seeing anything about devices it was not granted. An empty `known` with `waitMs: 0` fetches the baseline. Duplicate ports in `known` are `DataError`. The app cannot push, so this long-poll is the event path.
 
 ## Negotiation
 
@@ -128,10 +134,10 @@ Current values (ADR 0007, which records the measurements behind them): extension
 Both directions use absolute byte offsets, which make every resend idempotent even when it coalesces differently from the original.
 
 - **Write** (`stream.write`): `data` holds the bytes starting at `offset`. The app accepts the part it has not seen (bytes before its write cursor are duplicates and are skipped), up to its free space, and replies with its new write cursor (`offset`) and remaining `credit` in bytes. A write that starts past the cursor is `InvalidStateError`. The sender keeps unacknowledged bytes and resends from the acknowledged offset.
-- **Read** (`stream.read`): `offset` is the first byte the reader has not consumed; it acknowledges and releases everything before it. `maxBytes` is the reader's credit. The reply carries the bytes from `offset`, at most `min(maxBytes, maxChunkBytes)`. A lost reply is recovered by re-reading from the same offset. A read behind an earlier acknowledgement (a stale, superseded pull) gets an empty reply.
+- **Read** (`stream.read`): `offset` is the first byte the reader has not consumed; it acknowledges and releases everything before it. `maxBytes` is the reader's credit. The reply carries the bytes from `offset`, at most `min(maxBytes, maxChunkBytes)`, and stops early at an unacknowledged receive mark (above). A lost reply is recovered by re-reading from the same offset. A read behind an earlier acknowledgement (a stale, superseded pull) gets an empty reply.
 - **Holds**: a read with no data, or a write with no credit (including an empty write, which asks for credit), is held until it can make progress or `min(waitMs, maxWaitMs)` elapses, then answered (empty data, or the unchanged cursor). A newer held request on the same stream and direction releases the older one. The background's per-attempt timeout adds `waitMs` to the base timeout, so a hold is never mistaken for a loss.
 - **Adaptive chunking**: senders keep one request in flight per direction and coalesce everything queued meanwhile into the next message, up to `min(maxChunkBytes, credit)`. Under light load a message carries a few bytes and leaves at once; under heavy load messages grow toward the limit, and the message rate stays bounded by round trips and pacing rather than by the data rate.
-- Idle streams (no request for 5 minutes) are closed by the app, closing their port. Limits: 16 streams per origin, 64 in total (loopback and port streams together).
+- Idle streams (no request for 5 minutes) are closed by the app, closing their port. The polyfill sends an empty `stream.write` with `waitMs: 0` every 60 s on an otherwise idle open port. Limits: 16 streams per origin, 64 in total (loopback and port streams together).
 
 ## Reliability and pacing
 
@@ -142,7 +148,7 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 
 ## Errors
 
-`error.name` is one of the Web Serial `DOMException` names (`SecurityError`, `NotFoundError`, `InvalidStateError`, `NetworkError`, `NotSupportedError`, `NotAllowedError`, `AbortError`, `BufferOverrunError`, `BreakError`, `FramingError`, `ParityError`, `UnknownError`) or a bridge-level `DataError` (schema violation) / `TimeoutError` (polyfill deadline). M4 maps them to `DOMException`s 1:1.
+`error.name` is one of the Web Serial `DOMException` names (`SecurityError`, `NotFoundError`, `InvalidStateError`, `NetworkError`, `NotSupportedError`, `NotAllowedError`, `AbortError`, `BufferOverrunError`, `BreakError`, `FramingError`, `ParityError`, `UnknownError`) or a bridge-level `DataError` (schema violation) / `TimeoutError` (polyfill deadline). The polyfill maps them to `DOMException`s 1:1, except that `DataError` and `TimeoutError` surface as `NetworkError`.
 
 ## Dev hooks
 
@@ -151,6 +157,6 @@ Built only with `WEBSERIAL_DEV=1` (`make install` passes it to both the extensio
 - Page: `window.__webserialDev` on every page the polyfill serves, with `call(type, body)` for raw bridge calls and the M1 measurement helpers.
 - App: a pending request can be answered unattended for end-to-end tests, through the same `ui.chooser.open`/`select`/`cancel` path the popup uses. `defaults write io.burns.WebSerial WSDevChooserAutoSelect <value>` where `<value>` is a device path (`/dev/cu.usbserial-0001`), `first`, or `cancel`; `defaults write io.burns.WebSerial WSDevChooserRemember -bool true` makes the grant persistent. The popup still opens; the hook opens its own view (retrying if the popup replaces it) and selects after the input guard. `defaults delete io.burns.WebSerial WSDevChooserAutoSelect` turns it off. Any process running as the user can write these defaults, which is why the hook exists only in dev builds.
 
-## Not yet covered
+## Page-side model
 
-Drain/flush, connect/disconnect events, and the rest of the control channel's polish arrive with M4 as new types under the same envelope.
+The polyfill (`extension/src/polyfill/bridge-transport.ts`) keeps one `stream.read` in flight per open port, prefetching up to `max(bufferSize, 64 KiB)` bytes ahead of the page, and coalesces page writes into one `stream.write` in flight, letting writes resolve while at most that many bytes wait. `readable.cancel()` maps to `port.flushInput`, `writable.abort()` to `port.flushOutput`, `writable.close()` to `port.drain`.

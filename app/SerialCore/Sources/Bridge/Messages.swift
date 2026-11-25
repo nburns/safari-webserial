@@ -3,7 +3,9 @@ import SerialCore
 
 /// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 3
+    public static let version = 4
+    /// Most ports one serial.watch may list as known.
+    public static let maxKnownPorts = 256
     /// Most filters one requestPort may carry; far more than any real page needs.
     public static let maxFilters = 64
     /// Hard cap on any `data` field, matching MAX_DATA_BYTES in the extension (ADR 0007).
@@ -99,10 +101,12 @@ public enum Request: Equatable, Sendable {
              .chooserSelect, .chooserCancel:
             nil
         case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
-        case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _): origin
+        case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _, _): origin
         case let .requestPort(origin, _, _, _), let .getPorts(origin), let .forget(origin, _): origin
         case let .portOpen(origin, _, _, _), let .portClose(origin, _): origin
         case let .portSetSignals(origin, _, _), let .portGetSignals(origin, _): origin
+        case let .portFlushInput(origin, _), let .portFlushOutput(origin, _, _), let .portDrain(origin, _, _, _): origin
+        case let .watch(origin, _, _): origin
         }
     }
 
@@ -111,7 +115,8 @@ public enum Request: Equatable, Sendable {
     case echo(origin: String, data: Data)
     case loopbackOpen(origin: String, stream: StreamID)
     case streamWrite(origin: String, stream: StreamID, offset: Int, data: Data, waitMs: Int)
-    case streamRead(origin: String, stream: StreamID, offset: Int, maxBytes: Int, waitMs: Int)
+    /// `errorsSeen`: how many receive errors the reader has consumed (docs/protocol.md, "Receive errors").
+    case streamRead(origin: String, stream: StreamID, offset: Int, maxBytes: Int, waitMs: Int, errorsSeen: Int)
     case streamClose(origin: String, stream: StreamID)
     case requestPort(origin: String, request: RequestID, filters: [PortFilter], waitMs: Int)
     case getPorts(origin: String)
@@ -120,6 +125,14 @@ public enum Request: Equatable, Sendable {
     case portClose(origin: String, port: PortID)
     case portSetSignals(origin: String, port: PortID, signals: OutputSignals)
     case portGetSignals(origin: String, port: PortID)
+    /// Discards received bytes and receive errors not yet read (`readable.cancel()`).
+    case portFlushInput(origin: String, port: PortID)
+    /// Discards output not yet transmitted (`writable.abort()`); the page will never send bytes before `offset`.
+    case portFlushOutput(origin: String, port: PortID, offset: Int)
+    /// Held until every byte before `offset` has been transmitted (`writable.close()`).
+    case portDrain(origin: String, port: PortID, offset: Int, waitMs: Int)
+    /// Held until the origin's available ports differ from `known` (connect/disconnect events).
+    case watch(origin: String, known: [PortID: WatchedState], waitMs: Int)
 
     // Extension UI (the toolbar popup; ADR 0011). The background accepts these only from the popup.
     case uiState
@@ -131,6 +144,12 @@ public enum Request: Equatable, Sendable {
     case chooserPoll(session: ChooserToken)
     case chooserSelect(session: ChooserToken, device: String, remember: Bool)
     case chooserCancel(session: ChooserToken)
+}
+
+/// What serial.watch tracks per granted port: device present, and how often it has come back.
+public struct WatchedState: Hashable, Sendable {
+    public let epoch: Int
+    public let connected: Bool
 }
 
 public struct Envelope: Equatable, Sendable {
@@ -179,7 +198,8 @@ extension Envelope {
         if let request = try parseOwnBody(type: type, fields: &f) { return request }
         switch type {
         case "echo", "loopback.open", "stream.write", "stream.read", "stream.close", "serial.requestPort",
-             "serial.getPorts", "port.forget", "port.open", "port.close", "port.setSignals", "port.getSignals":
+             "serial.getPorts", "serial.watch", "port.forget", "port.open", "port.close", "port.setSignals",
+             "port.getSignals", "port.flushInput", "port.flushOutput", "port.drain":
             break
         default:
             throw ProtocolViolation(path: "request.type", detail: "unknown value")
@@ -201,7 +221,8 @@ extension Envelope {
             request = .streamRead(
                 origin: origin, stream: try stream(&b), offset: try b.integer("offset", min: 0, max: maxID),
                 maxBytes: try b.integer("maxBytes", min: 1, max: BridgeProtocol.maxDataBytes),
-                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
+                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs),
+                errorsSeen: try b.optionalInteger("errorsSeen", min: 0, max: maxID) ?? 0)
         case "stream.close":
             request = .streamClose(origin: origin, stream: try stream(&b))
         case "serial.requestPort":
@@ -211,6 +232,19 @@ extension Envelope {
                 waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
         case "serial.getPorts":
             request = .getPorts(origin: origin)
+        case "serial.watch":
+            let entries = try b.objects("known", maxCount: BridgeProtocol.maxKnownPorts, knownPort)
+            let known = Dictionary(entries, uniquingKeysWith: { first, _ in first })
+            guard known.count == entries.count else { throw ProtocolViolation(path: "request.body.known", detail: "duplicate port") }
+            request = .watch(origin: origin, known: known, waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
+        case "port.flushInput":
+            request = .portFlushInput(origin: origin, port: try port(&b))
+        case "port.flushOutput":
+            request = .portFlushOutput(origin: origin, port: try port(&b), offset: try b.integer("offset", min: 0, max: maxID))
+        case "port.drain":
+            request = .portDrain(
+                origin: origin, port: try port(&b), offset: try b.integer("offset", min: 0, max: maxID),
+                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
         case "port.forget":
             request = .forget(origin: origin, port: try port(&b))
         case "port.open":
@@ -270,6 +304,13 @@ extension Envelope {
 
     private static func port(_ b: inout Fields) throws(ProtocolViolation) -> PortID {
         PortID(raw: try b.string("port", maxLength: 32, matching: hexIDPattern))
+    }
+
+    private static func knownPort(_ f: inout Fields) throws(ProtocolViolation) -> (PortID, WatchedState) {
+        let id = PortID(raw: try f.string("port", maxLength: 32, matching: hexIDPattern))
+        let state = WatchedState(epoch: try f.integer("epoch", min: 0, max: maxID), connected: try f.boolean("connected"))
+        try f.finish()
+        return (id, state)
     }
 
     /// Spec: a filter needs usbVendorId; usbProductId alone, or an empty filter, is a TypeError page-side.
