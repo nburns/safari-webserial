@@ -2,7 +2,6 @@ import Bridge
 import Foundation
 import os
 import Security
-import ServiceManagement
 
 private let log = Logger(subsystem: "io.burns.WebSerial", category: "bridge")
 
@@ -19,60 +18,55 @@ private final class BridgeEndpoint: NSObject, BridgeXPC {
     }
 }
 
-/// Vends the bridge over the launchd-registered app-group Mach service (ADR 0003) to the appex only (ADR 0004).
+/// Vends the bridge over the launchd-registered app-group Mach service (ADR 0003) to the appex only
+/// (ADR 0004). Peers that fail the code-signing requirement never reach the endpoint.
 final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
-    static let shared = BridgeListener()
-
-    private var listener: NSXPCListener?
-    private let endpoint = BridgeEndpoint(service: BridgeService())
+    private let listener: NSXPCListener
+    private let endpoint: BridgeEndpoint
     private let requirement: String
 
-    override init() {
-        let team = Self.ownTeamIdentifier()
+    init(service: BridgeService) {
+        // ADR 0004: no team identity means no way to validate peers, so refuse to serve at all.
+        guard let team = CodeIdentity.ownTeamIdentifier() else {
+            fatalError("app is not signed with a team identity; XPC peer validation impossible")
+        }
         requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(BridgeXPCConfig.appexIdentifier)\""
+        endpoint = BridgeEndpoint(service: service)
+        listener = NSXPCListener(machServiceName: BridgeXPCConfig.machServiceName())
         super.init()
+        listener.delegate = self
     }
 
     func start() {
-        let agent = SMAppService.agent(plistName: "io.burns.webserial.agent.plist")
-        if agent.status != .enabled {
-            do {
-                try agent.register()
-            } catch {
-                // Without the agent the appex cannot reach us; M3's UI surfaces this state to the user.
-                log.error("launch agent registration failed: \(String(describing: error), privacy: .public)")
-            }
-        }
-        log.notice("launch agent status \(agent.status.rawValue)")
-
-        let listener = NSXPCListener(machServiceName: BridgeXPCConfig.machServiceName())
-        listener.delegate = self
         listener.resume()
-        self.listener = listener
+        log.notice("listening on \(BridgeXPCConfig.machServiceName(), privacy: .public)")
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        // Evaluated against the peer's audit token on every message; a mismatch invalidates the connection.
+        // Evaluated by libxpc against the peer's audit token on every message, before the exported object
+        // sees it; a mismatch invalidates the connection. Set before resume() so no message slips past.
         connection.setCodeSigningRequirement(requirement)
         connection.exportedInterface = NSXPCInterface(with: BridgeXPC.self)
         connection.exportedObject = endpoint
+        connection.invalidationHandler = { [pid = connection.processIdentifier] in
+            log.info("xpc connection from pid \(pid) ended")
+        }
         connection.resume()
         return true
     }
+}
 
-    private static func ownTeamIdentifier() -> String {
+enum CodeIdentity {
+    /// The team ID in this process's own signature, or nil when unsigned or ad-hoc signed.
+    static func ownTeamIdentifier() -> String? {
         var code: SecCode?
         var staticCode: SecStaticCode?
         var info: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
               SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
               SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let dict = info as? [String: Any],
-              let team = dict[kSecCodeInfoTeamIdentifier as String] as? String
-        else {
-            // ADR 0004: no team identity means no way to validate peers, so refuse to serve at all.
-            fatalError("app is not signed with a team identity; XPC peer validation impossible")
-        }
-        return team
+              let dict = info as? [String: Any]
+        else { return nil }
+        return dict[kSecCodeInfoTeamIdentifier as String] as? String
     }
 }

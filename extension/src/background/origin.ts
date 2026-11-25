@@ -41,3 +41,20 @@ export function isPotentiallyTrustworthy(origin: string): boolean {
   if (host === "[::1]") return true;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
+
+/**
+ * Web Serial's permissions policy defaults to 'self', so a cross-origin frame has no access unless its
+ * embedder delegates it with allow="serial". The background cannot see that attribute, so cross-origin
+ * frames are refused outright (stricter than the spec; ADR 0009). Returns the error to report, or null.
+ */
+export function crossOriginFrameError(sender: browser.runtime.MessageSender | undefined, origin: string): BridgeError | null {
+  if (sender?.frameId === 0) return null;
+  const top = sender?.tab?.url;
+  let topOrigin: string;
+  try {
+    topOrigin = new URL(top ?? "").origin;
+  } catch {
+    return new BridgeError("SecurityError", "cannot determine the top-level origin");
+  }
+  return topOrigin === origin ? null : new BridgeError("SecurityError", "Web Serial is not available in cross-origin frames");
+}

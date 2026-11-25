@@ -1,10 +1,23 @@
 import { isBase64 } from "./base64";
-import { type Check, SchemaError, integer, isPlainObject, literal, object, oneOf, string } from "./schema";
+import {
+  type Check,
+  SchemaError,
+  array,
+  boolean,
+  integer,
+  isPlainObject,
+  literal,
+  object,
+  oneOf,
+  oneOfNumbers,
+  optional,
+  string,
+} from "./schema";
 
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -17,6 +30,9 @@ export const MAX_WAIT_MS = 120_000;
 
 /** Per page channel: bounds memory a page can pin in the content script and the shared background. */
 export const MAX_CALLS_IN_FLIGHT = 64;
+
+/** Most filters one requestPort may carry (the app enforces the same). */
+export const MAX_FILTERS = 64;
 
 /** runtime.Port name used between content scripts and the background. */
 export const CONTENT_PORT_NAME = "webserial";
@@ -74,8 +90,13 @@ const data: Check<string> = (value, path) => {
   if (!isBase64(value)) throw new SchemaError(path, "malformed base64");
   return value;
 };
-// 128-bit random id chosen by the extension; the app scopes it to the requesting origin.
-const streamId = string(/^[0-9a-f]{32}$/, 32);
+// 128-bit random ids: streams and requestPort calls are chosen by the polyfill, ports by the app (one per
+// grant). The app scopes all of them to the requesting origin.
+const hexId = string(/^[0-9a-f]{32}$/, 32);
+const streamId = hexId;
+const portId = hexId;
+const u16 = integer(0, 0xffff);
+const flag = boolean();
 // Serialized web origin as produced by URL.origin for http(s) URLs.
 const origin = string(/^https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?$/, 300);
 const wireError: Check<WireError> = object({ name: oneOf(ERROR_NAMES), message: string(/^[^]*$/, 1000) });
@@ -102,18 +123,66 @@ const sharedSchemas = {
   "stream.close": schema(object({ stream: streamId }), object({})),
 };
 
+// Web Serial SerialPortFilter, USB only; the polyfill turns spec violations ({}, product without vendor)
+// into TypeErrors before they get here.
+const portFilter = object({ usbVendorId: u16, usbProductId: optional(u16) });
+// SerialPortInfo: what getInfo() reveals, USB vendor and product id only.
+const portInfo = object({ usbVendorId: optional(u16), usbProductId: optional(u16) });
+const portEntry = object({ port: portId, info: portInfo });
+
+const pendingChoice = object({ status: literal("pending") });
+const grantedChoice = object({ status: literal("granted"), port: portId, info: portInfo });
+const requestPortResult: Check<ReturnType<typeof pendingChoice> | ReturnType<typeof grantedChoice>> = (value, path) =>
+  isPlainObject(value) && value["status"] === "pending" ? pendingChoice(value, path) : grantedChoice(value, path);
+
+const portSchemas = {
+  // Held like a read: answered "pending" after waitMs until the user decides; resends with the same
+  // `request` attach to the same chooser.
+  "serial.requestPort": schema(
+    object({ request: hexId, filters: array(portFilter, MAX_FILTERS), waitMs }),
+    requestPortResult,
+  ),
+  "serial.getPorts": schema(object({}), object({ ports: array(portEntry, 4096) })),
+  "port.forget": schema(object({ port: portId }), object({})),
+  "port.open": schema(
+    object({
+      port: portId,
+      stream: streamId,
+      baudRate: integer(1, 0xffffffff),
+      dataBits: oneOfNumbers([7, 8] as const),
+      stopBits: oneOfNumbers([1, 2] as const),
+      parity: oneOf(["none", "even", "odd"] as const),
+      flowControl: oneOf(["none", "hardware"] as const),
+    }),
+    object({ credit: byteCount }),
+  ),
+  "port.close": schema(object({ port: portId }), object({})),
+  "port.setSignals": schema(
+    object({ port: portId, dataTerminalReady: optional(flag), requestToSend: optional(flag), break: optional(flag) }),
+    object({}),
+  ),
+  "port.getSignals": schema(
+    object({ port: portId }),
+    object({ dataCarrierDetect: flag, clearToSend: flag, ringIndicator: flag, dataSetReady: flag }),
+  ),
+};
+
 const negotiated = object({ maxChunkBytes: integer(1, MAX_DATA_BYTES), maxWaitMs: waitMs });
 
 /** Calls made by the polyfill; relayed by the content script and answered by the background. */
 export const CALLS = {
   info: schema(object({}), negotiated),
   ...sharedSchemas,
+  ...portSchemas,
 };
 
 /** Requests on the native leg (background -> appex -> app). */
 export const NATIVE = {
   hello: schema(object({ maxChunkBytes: integer(1, MAX_DATA_BYTES) }), negotiated),
+  // The background's own: plain-HTTP origins the user excepted in the app (ADR 0002).
+  config: schema(object({}), object({ insecureOrigins: array(origin, 4096) })),
   ...sharedSchemas,
+  ...portSchemas,
 };
 
 export type CallType = keyof typeof CALLS;
@@ -127,9 +196,9 @@ export type Negotiated = CallResult<"info">;
 export const CALL_TYPES = Object.keys(CALLS) as CallType[];
 export const NATIVE_TYPES = Object.keys(NATIVE) as NativeType[];
 
-/** Native requests originated by a page carry its browser-asserted origin; hello is the background's own. */
+/** Native requests originated by a page carry its browser-asserted origin; hello and config are the background's own. */
 export function nativeTypeNeedsOrigin(type: NativeType): boolean {
-  return type !== "hello";
+  return type !== "hello" && type !== "config";
 }
 
 // Polyfill <-> content <-> background leg.
@@ -196,7 +265,8 @@ export const BASE_TIMEOUT_MS = 5000;
 /** Per-attempt native timeout: held requests add their hold time, big payloads add transfer time. */
 export function timeoutFor(type: CallType | NativeType, body: unknown): number {
   const b = body as { waitMs?: number; data?: string };
-  const wait = type === "stream.read" || type === "stream.write" ? (b.waitMs ?? 0) : 0;
+  const held = type === "stream.read" || type === "stream.write" || type === "serial.requestPort";
+  const wait = held ? (b.waitMs ?? 0) : 0;
   // ~1 ms per 1000 base64 chars: well under the ~3 MB/s observed for 32 MiB echoes (ADR 0007).
   const transfer = typeof b.data === "string" ? Math.floor(b.data.length / 1000) : 0;
   return BASE_TIMEOUT_MS + wait + transfer;

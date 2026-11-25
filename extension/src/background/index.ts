@@ -1,6 +1,7 @@
 import { BridgeError, CONTENT_PORT_NAME, MAX_CALLS_IN_FLIGHT, type CallRequest, type CallReply, type NativeBody, parseCallRequest } from "../protocol";
+import { InsecureExceptions } from "./exceptions";
 import { NativeLink } from "./native";
-import { isPotentiallyTrustworthy, senderOrigin } from "./origin";
+import { crossOriginFrameError, senderOrigin } from "./origin";
 import { TokenBucket } from "./rate";
 
 const NATIVE_APP_ID = "io.burns.WebSerial";
@@ -8,11 +9,20 @@ const NATIVE_APP_ID = "io.burns.WebSerial";
 // ~10 messages/s sustained with headroom for short bursts, well under the ~150-in-a-few-seconds cap (ADR 0006).
 const bucket = new TokenBucket(30, 10);
 const link = new NativeLink({ connect: () => browser.runtime.connectNative(NATIVE_APP_ID), bucket });
+const exceptions = new InsecureExceptions(() => link.request("config", {}, null));
 
 async function handle(req: CallRequest, origin: string): Promise<unknown> {
   if (req.type === "info") return link.negotiated();
   // Every call other than info maps 1:1 onto the native request of the same name and body.
   return link.request(req.type, req.body as NativeBody<typeof req.type>, origin);
+}
+
+/** Why this frame may not use Web Serial, or null. Checked per call so exception changes apply. */
+async function accessError(sender: browser.runtime.MessageSender | undefined, origin: string): Promise<BridgeError | null> {
+  const frame = crossOriginFrameError(sender, origin);
+  if (frame !== null) return frame;
+  // Secure contexts only (ADR 0002), unless the user excepted this plain-HTTP origin in the app.
+  return (await exceptions.allows(origin)) ? null : new BridgeError("SecurityError", "Web Serial requires a secure context");
 }
 
 function toWire(cid: number, err: unknown): CallReply {
@@ -34,8 +44,6 @@ browser.runtime.onConnect.addListener((port) => {
     port.disconnect();
     return;
   }
-  // Secure contexts only (ADR 0002); per-origin insecure exceptions come from the app in M3.
-  const allowed = isPotentiallyTrustworthy(origin);
   let open = true;
   let inFlight = 0;
   port.onDisconnect.addListener(() => {
@@ -61,16 +69,16 @@ browser.runtime.onConnect.addListener((port) => {
       open = false;
       return;
     }
-    if (!allowed) {
-      reply(toWire(req.cid, new BridgeError("SecurityError", "Web Serial requires a secure context")));
-      return;
-    }
     if (inFlight >= MAX_CALLS_IN_FLIGHT) {
       reply(toWire(req.cid, new BridgeError("InvalidStateError", "too many calls in flight")));
       return;
     }
     inFlight++;
-    handle(req, origin)
+    accessError(port.sender, origin)
+      .then((denied) => {
+        if (denied !== null) throw denied;
+        return handle(req, origin);
+      })
       .then(
         (body) => reply({ cid: req.cid, type: "result", body }),
         (err: unknown) => reply(toWire(req.cid, err)),

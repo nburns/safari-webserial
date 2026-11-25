@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { NativeLink } from "../src/background/native";
 import { TokenBucket } from "../src/background/rate";
-import { BridgeError, EXTENSION_MAX_CHUNK_BYTES } from "../src/protocol";
+import { BridgeError, EXTENSION_MAX_CHUNK_BYTES, PROTOCOL_VERSION } from "../src/protocol";
 import { FakePort, installBrowserGlobal } from "./fakes";
 
 const ORIGIN = "https://example.com";
@@ -20,9 +20,9 @@ function setup() {
   const current = () => ports[ports.length - 1] as FakePort;
   const answerHello = (max = 65536) => {
     const hello = current().last();
-    expect(hello).toMatchObject({ v: 1, type: "hello", body: { maxChunkBytes: EXTENSION_MAX_CHUNK_BYTES } });
+    expect(hello).toMatchObject({ v: PROTOCOL_VERSION, type: "hello", body: { maxChunkBytes: EXTENSION_MAX_CHUNK_BYTES } });
     expect(hello).not.toHaveProperty("origin");
-    current().reply({ v: 1, id: hello["id"], type: "result", body: { maxChunkBytes: max, maxWaitMs: 20000 } });
+    current().reply({ v: PROTOCOL_VERSION, id: hello["id"], type: "result", body: { maxChunkBytes: max, maxWaitMs: 20000 } });
   };
   return { link, ports, current, answerHello };
 }
@@ -41,8 +41,8 @@ describe("NativeLink", () => {
     answerHello();
     await vi.advanceTimersByTimeAsync(0);
     const req = current().last();
-    expect(req).toMatchObject({ v: 1, type: "echo", origin: ORIGIN, body: { data: "AAAA" } });
-    current().reply({ v: 1, id: req["id"], type: "result", body: { data: "AAAA" } });
+    expect(req).toMatchObject({ v: PROTOCOL_VERSION, type: "echo", origin: ORIGIN, body: { data: "AAAA" } });
+    current().reply({ v: PROTOCOL_VERSION, id: req["id"], type: "result", body: { data: "AAAA" } });
     await expect(result).resolves.toEqual({ data: "AAAA" });
     await expect(link.negotiated()).resolves.toEqual({ maxChunkBytes: 65536, maxWaitMs: 20000 });
   });
@@ -58,8 +58,8 @@ describe("NativeLink", () => {
     const second = current().last();
     expect(second["id"]).not.toBe(first["id"]);
     expect(second["body"]).toEqual(first["body"]);
-    current().reply({ v: 1, id: first["id"], type: "result", body: { data: "AAAA" } });
-    current().reply({ v: 1, id: second["id"], type: "result", body: { data: "" } });
+    current().reply({ v: PROTOCOL_VERSION, id: first["id"], type: "result", body: { data: "AAAA" } });
+    current().reply({ v: PROTOCOL_VERSION, id: second["id"], type: "result", body: { data: "" } });
     await expect(result).resolves.toEqual({ data: "" });
   });
 
@@ -72,7 +72,7 @@ describe("NativeLink", () => {
     await vi.advanceTimersByTimeAsync(34_000);
     const req = current().last();
     expect(current().sent.filter((m) => m["type"] === "stream.read")).toHaveLength(1);
-    current().reply({ v: 1, id: req["id"], type: "result", body: { offset: 0, data: "" } });
+    current().reply({ v: PROTOCOL_VERSION, id: req["id"], type: "result", body: { offset: 0, data: "" } });
     await expect(result).resolves.toEqual({ offset: 0, data: "" });
   });
 
@@ -99,7 +99,7 @@ describe("NativeLink", () => {
     await vi.advanceTimersByTimeAsync(0);
     const req = current().last();
     expect(req["type"]).toBe("echo");
-    current().reply({ v: 1, id: req["id"], type: "result", body: { data: "AAAA" } });
+    current().reply({ v: PROTOCOL_VERSION, id: req["id"], type: "result", body: { data: "AAAA" } });
     await expect(result).resolves.toEqual({ data: "AAAA" });
   });
 
@@ -110,7 +110,7 @@ describe("NativeLink", () => {
     answerHello();
     await vi.advanceTimersByTimeAsync(0);
     const req = current().last();
-    current().reply({ v: 1, id: req["id"], type: "error", error: { name: "NotFoundError", message: "no stream" } });
+    current().reply({ v: PROTOCOL_VERSION, id: req["id"], type: "error", error: { name: "NotFoundError", message: "no stream" } });
     await expect(result).rejects.toEqual(new BridgeError("NotFoundError", "no stream"));
     expect(current().sent).toHaveLength(2);
   });
@@ -121,7 +121,7 @@ describe("NativeLink", () => {
     await vi.advanceTimersByTimeAsync(0);
     answerHello();
     await vi.advanceTimersByTimeAsync(0);
-    current().reply({ v: 1, id: current().last()["id"], type: "result", body: { data: 5 } });
+    current().reply({ v: PROTOCOL_VERSION, id: current().last()["id"], type: "result", body: { data: 5 } });
     await expect(result).rejects.toMatchObject({ name: "DataError" });
   });
 

@@ -8,6 +8,7 @@ import {
   parseCallRequest,
 } from "../protocol";
 import { HANDSHAKE_TYPE, type Handshake } from "../protocol/channel";
+import { activationGate } from "./activation";
 
 // Resends after the background worker is torn down mid-request (ADR 0005); calls are idempotent.
 const MAX_RESENDS = 2;
@@ -27,6 +28,8 @@ function start(): void {
   const channel = new MessageChannel();
   const page = channel.port1;
   const inFlight = new Map<number, InFlight>();
+  // Fails closed where UserActivation is missing.
+  const gate = activationGate(() => (navigator as { userActivation?: UserActivation }).userActivation?.isActive === true);
   let background: browser.runtime.Port | null = null;
 
   const toPage = (reply: CallReply): void => {
@@ -94,6 +97,11 @@ function start(): void {
       fail(request.cid, new BridgeError("InvalidStateError", "too many calls in flight"));
       return;
     }
+    const denied = gate(request);
+    if (denied !== null) {
+      page.postMessage({ cid: request.cid, type: "error", error: denied.toWire() } satisfies CallReply);
+      return;
+    }
     const entry: InFlight = { request, resends: 0 };
     inFlight.set(request.cid, entry);
     send(entry);
@@ -105,5 +113,46 @@ function start(): void {
   window.postMessage(handshake, location.origin, [channel.port2]);
 }
 
-// Secure contexts only (ADR 0002). Opaque origins (sandboxed frames, data:) never get the bridge.
-if (window.isSecureContext && location.origin !== "null") start();
+/** True unless this is a cross-origin frame (which the background refuses anyway; ADR 0009). */
+function sameOriginAsTop(): boolean {
+  try {
+    return window.top === window || window.top?.location.origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Asks the background whether the user excepted this plain-HTTP origin in the app (ADR 0002). The background
+ * decides from browser-asserted sender metadata, not from anything this page could influence.
+ */
+function insecureOriginAllowed(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const port = browser.runtime.connect({ name: CONTENT_PORT_NAME });
+    const done = (allowed: boolean): void => {
+      port.disconnect();
+      resolve(allowed);
+    };
+    port.onMessage.addListener((message) => {
+      try {
+        done(parseCallReply(message).type === "result");
+      } catch {
+        done(false);
+      }
+    });
+    port.onDisconnect.addListener(() => resolve(false));
+    port.postMessage({ cid: 1, type: "info", body: {} } satisfies CallRequest);
+  });
+}
+
+// Opaque origins (sandboxed frames, data:) never get the bridge. Secure contexts get it synchronously at
+// document_start; plain-HTTP pages only after the background confirms an explicit exception (ADR 0002).
+if (location.origin !== "null") {
+  if (window.isSecureContext) {
+    start();
+  } else if (sameOriginAsTop()) {
+    void insecureOriginAllowed().then((allowed) => {
+      if (allowed) start();
+    });
+  }
+}

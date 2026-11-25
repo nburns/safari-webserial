@@ -11,11 +11,16 @@ public enum BridgeXPCConfig {
     /// The only client the app's listener accepts (ADR 0004).
     public static let appexIdentifier = "io.burns.WebSerialExtension"
 
-    /// Mach service names reachable from the sandboxed appex must be prefixed with its app group (ADR 0003).
-    public static func machServiceName(bundle: Bundle = .main) -> String {
+    /// The team-prefixed App Group both targets are entitled to.
+    public static func appGroup(bundle: Bundle = .main) -> String {
         guard let group = bundle.object(forInfoDictionaryKey: appGroupKey) as? String, !group.isEmpty else {
             fatalError("\(appGroupKey) missing from Info.plist")
         }
-        return group + ".xpc"
+        return group
+    }
+
+    /// Mach service names reachable from the sandboxed appex must be prefixed with its app group (ADR 0003).
+    public static func machServiceName(bundle: Bundle = .main) -> String {
+        appGroup(bundle: bundle) + ".xpc"
     }
 }

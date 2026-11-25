@@ -11,7 +11,7 @@ declare namespace browser.runtime {
     url?: string;
     origin?: string;
     frameId?: number;
-    tab?: { id?: number };
+    tab?: { id?: number; url?: string };
   }
 
   interface Port {

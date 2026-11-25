@@ -1,6 +1,8 @@
 XCODEPROJ := app/WebSerial.xcodeproj
 NOTARY_PROFILE ?= hister-safari-notary
 RELEASE_APP := build/DerivedData/Build/Products/Release/WebSerial.app
+# WEBSERIAL_DEV=1 also compiles the app's dev-only hooks (chooser auto-select; docs/protocol.md, "Dev hooks").
+SWIFT_DEV := $(if $(filter 1,$(WEBSERIAL_DEV)),SWIFT_ACTIVE_COMPILATION_CONDITIONS='$$(inherited) WEBSERIAL_DEV')
 
 .PHONY: all ext generate build build-unsigned release release-app notarize notarize-app install install-app test clean
 
@@ -13,17 +15,17 @@ generate: ext
 	cd app && xcodegen generate
 
 build: generate
-	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug build
+	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug $(SWIFT_DEV) build
 
 build-unsigned: generate
-	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug CODE_SIGNING_ALLOWED=NO build
+	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Debug CODE_SIGNING_ALLOWED=NO $(SWIFT_DEV) build
 
 release: generate
 	$(MAKE) release-app
 
 # Builds from whatever is in extension/dist; spike/install-variant.sh overlays it first.
 release-app:
-	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Release -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS=--timestamp CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO build
+	xcodebuild -project "$(XCODEPROJ)" -scheme WebSerial -configuration Release -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS=--timestamp CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO $(SWIFT_DEV) build
 
 notarize: release
 	$(MAKE) notarize-app

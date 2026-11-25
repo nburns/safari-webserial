@@ -30,6 +30,8 @@ targets:
         CFBundleShortVersionString: "0.1.0"
         WSAppGroupIdentifier: $(TeamIdentifierPrefix)io.burns.webserial
         NSHumanReadableCopyright: "MIT License"
+        # Accessory app: no Dock icon or menu bar; windows only for the chooser and management (ADR 0010).
+        LSUIElement: true
     dependencies:
       - target: WebSerialExtension
       - package: SerialCore

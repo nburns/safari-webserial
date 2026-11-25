@@ -12,15 +12,33 @@ export class SchemaError extends Error {
 
 export type Check<T> = (value: unknown, path: string) => T;
 
+const OPTIONAL = Symbol("optional");
+export type OptionalCheck<T> = Check<T | undefined> & { [OPTIONAL]: true };
+
+/** A field that may be absent (but, when present, must pass `check`; `undefined` is not "present"). */
+export function optional<T>(check: Check<T>): OptionalCheck<T> {
+  const c = ((value: unknown, path: string) => check(value, path)) as OptionalCheck<T>;
+  c[OPTIONAL] = true;
+  return c;
+}
+
+function isOptional(check: Check<unknown>): boolean {
+  return (check as Partial<OptionalCheck<unknown>>)[OPTIONAL] === true;
+}
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-export function object<S extends Record<string, Check<unknown>>>(
-  shape: S,
-): Check<{ [K in keyof S]: ReturnType<S[K]> }> {
+type Shaped<S extends Record<string, Check<unknown>>> = {
+  [K in keyof S as S[K] extends OptionalCheck<unknown> ? never : K]: ReturnType<S[K]>;
+} & {
+  [K in keyof S as S[K] extends OptionalCheck<unknown> ? K : never]?: Exclude<ReturnType<S[K]>, undefined>;
+};
+
+export function object<S extends Record<string, Check<unknown>>>(shape: S): Check<Shaped<S>> {
   const keys = Object.keys(shape);
   return (value, path) => {
     if (!isPlainObject(value)) throw new SchemaError(path, "expected object");
@@ -29,10 +47,14 @@ export function object<S extends Record<string, Check<unknown>>>(
     }
     const out: Record<string, unknown> = {};
     for (const key of keys) {
-      if (!Object.hasOwn(value, key)) throw new SchemaError(`${path}.${key}`, "missing field");
-      out[key] = (shape[key] as Check<unknown>)(value[key], `${path}.${key}`);
+      const check = shape[key] as Check<unknown>;
+      if (!Object.hasOwn(value, key)) {
+        if (isOptional(check)) continue;
+        throw new SchemaError(`${path}.${key}`, "missing field");
+      }
+      out[key] = check(value[key], `${path}.${key}`);
     }
-    return out as { [K in keyof S]: ReturnType<S[K]> };
+    return out as Shaped<S>;
   };
 }
 
@@ -66,5 +88,29 @@ export function oneOf<T extends string>(allowed: readonly T[]): Check<T> {
       throw new SchemaError(path, "unknown value");
     }
     return value as T;
+  };
+}
+
+export function boolean(): Check<boolean> {
+  return (value, path) => {
+    if (typeof value !== "boolean") throw new SchemaError(path, "expected boolean");
+    return value;
+  };
+}
+
+export function oneOfNumbers<T extends number>(allowed: readonly T[]): Check<T> {
+  return (value, path) => {
+    if (typeof value !== "number" || !(allowed as readonly number[]).includes(value)) {
+      throw new SchemaError(path, "unknown value");
+    }
+    return value as T;
+  };
+}
+
+export function array<T>(element: Check<T>, maxLength: number): Check<T[]> {
+  return (value, path) => {
+    if (!Array.isArray(value)) throw new SchemaError(path, "expected array");
+    if (value.length > maxLength) throw new SchemaError(path, `more than ${maxLength} elements`);
+    return value.map((item, i) => element(item, `${path}[${i}]`));
   };
 }

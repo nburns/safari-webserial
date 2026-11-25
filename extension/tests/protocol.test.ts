@@ -29,13 +29,13 @@ describe("native request validation", () => {
     ["unknown envelope field", { ...write, extra: 1 }],
     ["unknown body field", { ...write, body: { ...write.body, extra: true } }],
     ["missing body field", { ...write, body: { stream, offset: 0, data: "AAEC" } }],
-    ["wrong version", { ...write, v: 2 }],
+    ["wrong version", { ...write, v: 1 }],
     ["unknown type", { ...write, type: "stream.seek" }],
     ["non-integer offset", { ...write, body: { ...write.body, offset: 1.5 } }],
     ["negative offset", { ...write, body: { ...write.body, offset: -1 } }],
     ["bad base64", { ...write, body: { ...write.body, data: "AAE" } }],
     ["bad stream id", { ...write, body: { ...write.body, stream: "XYZ" } }],
-    ["missing origin", { v: 1, id: 7, type: "stream.write", body: write.body }],
+    ["missing origin", { v: PROTOCOL_VERSION, id: 7, type: "stream.write", body: write.body }],
     ["opaque origin", { ...write, origin: "null" }],
     ["origin with path", { ...write, origin: "https://example.com/x" }],
     ["id zero", { ...write, id: 0 }],
@@ -45,7 +45,7 @@ describe("native request validation", () => {
   });
 
   test("hello must not carry an origin", () => {
-    const hello = { v: 1, id: 1, type: "hello", body: { maxChunkBytes: 1024 } };
+    const hello = { v: PROTOCOL_VERSION, id: 1, type: "hello", body: { maxChunkBytes: 1024 } };
     expect(parseNativeRequest(hello)).toEqual(hello);
     expect(() => parseNativeRequest({ ...hello, origin: "https://example.com" })).toThrow(SchemaError);
   });
@@ -59,7 +59,7 @@ describe("native request validation", () => {
 
 describe("replies", () => {
   test("native error reply needs a known DOMException name", () => {
-    const ok = { v: 1, id: 3, type: "error", error: { name: "NotFoundError", message: "gone" } };
+    const ok = { v: PROTOCOL_VERSION, id: 3, type: "error", error: { name: "NotFoundError", message: "gone" } };
     expect(parseNativeReply(ok)).toEqual(ok);
     expect(() => parseNativeReply({ ...ok, error: { name: "Oops", message: "" } })).toThrow(SchemaError);
   });
