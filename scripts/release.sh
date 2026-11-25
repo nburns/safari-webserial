@@ -5,7 +5,8 @@
 #   NOTARY_PROFILE=<notarytool keychain profile> scripts/release.sh
 #
 # Optional: NOTARY_KEYCHAIN (keychain holding the profile), RELEASE_TAG (e.g. v0.1.0; must match the app's
-# version), RELEASE_DIR (output directory, default build/release).
+# version), RELEASE_DIR (output directory, default build/release), RELEASE_ALLOW_DIRTY=1 (test builds from a
+# working tree with uncommitted changes).
 # Output: $RELEASE_DIR/WebSerial-<version>.dmg and its .sha256.
 set -euo pipefail
 
@@ -17,6 +18,12 @@ if [ -n "${WEBSERIAL_DEV:-}" ]; then
   exit 1
 fi
 : "${NOTARY_PROFILE:?set NOTARY_PROFILE to a notarytool keychain profile name}"
+# A release is built from a commit, not from whatever is in the working tree.
+if [ "${RELEASE_ALLOW_DIRTY:-0}" != "1" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "error: uncommitted changes; commit them, or set RELEASE_ALLOW_DIRTY=1 for a test build" >&2
+  git status --short --untracked-files=no >&2
+  exit 1
+fi
 
 OUT="${RELEASE_DIR:-$ROOT/build/release}"
 DERIVED="$OUT/DerivedData"
