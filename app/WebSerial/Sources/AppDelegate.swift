@@ -1,5 +1,6 @@
 import AppKit
 import Bridge
+import CryptoKit
 import os
 import SafariServices
 import SerialCore
@@ -69,13 +70,44 @@ enum AgentService {
 
     static var service: SMAppService { SMAppService.agent(plistName: plistName) }
 
+    /// Digest of the launchd plist last registered; launchd keeps the plist it was given at registration.
+    private static let registeredPlistKey = "WSRegisteredAgentPlistSHA256"
+
+    /// Registers the agent, or re-registers it when the bundled plist changed since it was registered: launchd
+    /// keeps using the old job definition until then (SMAppService.h). A user who turned the agent off
+    /// (requiresApproval) is left alone.
     static func registerIfNeeded() {
         let agent = service
-        guard agent.status == .notRegistered || agent.status == .notFound else { return }
+        let digest = bundledPlistDigest()
+        switch agent.status {
+        case .notRegistered, .notFound:
+            break
+        case .enabled where digest != nil && UserDefaults.standard.string(forKey: registeredPlistKey) != digest:
+            log.notice("launch agent plist changed; re-registering")
+            do {
+                try agent.unregister()
+            } catch {
+                log.error("launch agent unregistration failed: \(String(describing: error), privacy: .public)")
+                return
+            }
+        default:
+            return
+        }
         do {
             try agent.register()
+            UserDefaults.standard.set(digest, forKey: registeredPlistKey)
         } catch {
             log.error("launch agent registration failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private static func bundledPlistDigest() -> String? {
+        let url = Bundle.main.bundleURL.appending(path: "Contents/Library/LaunchAgents/\(plistName)")
+        do {
+            return SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+        } catch {
+            log.error("launch agent plist unreadable: \(String(describing: error), privacy: .public)")
+            return nil
         }
     }
 }

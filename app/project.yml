@@ -45,7 +45,8 @@ targets:
       # launchd agent so the app-group Mach service is registered with launchd (ADR 0003: an
       # NSXPCListener in a LaunchServices-launched app never becomes reachable by name).
       # outputFiles is load-bearing: without it the new build system may run this after
-      # code signing and break the bundle's seal.
+      # code signing and break the bundle's seal. MallocSpaceEfficient makes malloc return freed small-block
+      # pages at once; without it the idle agent kept ~4 MB of free heap dirty (ADR 0014).
       - name: Write launch agent plist
         basedOnDependencyAnalysis: false
         outputFiles:
@@ -68,6 +69,8 @@ targets:
             -c "Add :AssociatedBundleIdentifiers:0 string ${PRODUCT_BUNDLE_IDENTIFIER}" \
             -c "Add :LimitLoadToSessionType string Aqua" \
             -c "Add :ProcessType string Interactive" \
+            -c "Add :EnvironmentVariables dict" \
+            -c "Add :EnvironmentVariables:MallocSpaceEfficient string 1" \
             "$PLIST"
   WebSerialExtension:
     type: app-extension
