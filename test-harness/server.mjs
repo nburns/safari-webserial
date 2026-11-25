@@ -35,7 +35,7 @@ const TYPES = {
 function resolvePath(pathname) {
   if (pathname === "/resources/WebIDLParser.js") return join(upstream, "resources/webidl2/lib/webidl2.js");
   if (pathname.startsWith("/harness/")) return join(here, "dist", pathname.slice("/harness/".length));
-  if (pathname.startsWith("/esptool/")) return join(here, pathname.slice(1));
+  if (pathname.startsWith("/esptool/firmware/")) return join(here, "firmware", pathname.slice("/esptool/firmware/".length));
   if (pathname.startsWith("/node_modules/")) return join(here, pathname.slice(1));
   if (pathname.startsWith("/wpt_internal/serial/")) return join(chromium, pathname.slice("/wpt_internal/serial/".length));
   return join(upstream, pathname.slice(1));

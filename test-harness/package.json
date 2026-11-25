@@ -1,0 +1,13 @@
+{
+  "name": "webserial-test-harness",
+  "private": true,
+  "type": "module",
+  "description": "Localhost test tooling: WPT harness and the esptool-js hardware test. Never shipped.",
+  "scripts": {
+    "serve": "node server.mjs"
+  },
+  "devDependencies": {
+    "esptool-js": "0.7.1",
+    "spark-md5": "3.0.2"
+  }
+}

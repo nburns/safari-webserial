@@ -1,0 +1,169 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>esptool-js hardware test</title>
+<style>
+  body { font: 13px ui-monospace, monospace; margin: 16px; }
+  #log { white-space: pre-wrap; }
+  .ok { color: #070; } .bad { color: #b00; }
+</style>
+<h1>esptool-js over the extension's navigator.serial</h1>
+<p>Flashes test-harness/firmware/&lt;FIRMWARE&gt; to an ESP32 at 921600 baud, verifies it, resets, and reads the boot log.
+Uses a port this origin was already granted, else asks (click).</p>
+<button id="go">Flash</button>
+<div id="log"></div>
+<script src="/node_modules/spark-md5/spark-md5.min.js"></script>
+<script type="module">
+import { ESPLoader, Transport } from "/node_modules/esptool-js/bundle.js";
+
+const FIRMWARE = "/esptool/firmware/ESP32_GENERIC-20260824-v1.29.0.bin";
+const FLASH_OFFSET = 0x1000;
+const FLASH_BAUD = 921600;
+const BOOT_BAUD = 115200;
+const BOOT_MARKER = "MicroPython v1.29.0";
+
+const out = document.getElementById("log");
+// ?trace logs every SerialPort call the loader makes.
+if (new URLSearchParams(location.search).has("trace")) {
+  for (const name of ["open", "close", "setSignals", "getSignals"]) {
+    const orig = SerialPort.prototype[name];
+    SerialPort.prototype[name] = async function (...args) {
+      log(`port.${name}(${JSON.stringify(args)})`);
+      try {
+        return await orig.apply(this, args);
+      } catch (err) {
+        log(`port.${name} failed: ${err.name}: ${err.message}`, "bad");
+        throw err;
+      }
+    };
+  }
+}
+const log = (msg, cls) => {
+  const line = document.createElement("div");
+  line.textContent = `${(performance.now() / 1000).toFixed(2)} ${msg}`;
+  if (cls) line.className = cls;
+  out.append(line);
+};
+const terminal = {
+  clean() {},
+  writeLine: (data) => log(data),
+  write: (data) => log(data),
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function report(result) {
+  // The tail of the on-page log, so a failure can be diagnosed from results/esptool.json alone.
+  result.log = out.innerText.split("\n").slice(-400).join("\n");
+  const trace = window.__transport?.traceLog;
+  if (trace) result.trace = trace.split("\n").slice(-300).map((l) => l.slice(0, 240)).join("\n");
+  window.__esptoolResult = result;
+  const res = await fetch("/results", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ test: "/esptool", ...result }),
+  });
+  if (!res.ok) log(`result upload failed: ${res.status}`, "bad");
+}
+
+async function firmware() {
+  const res = await fetch(FIRMWARE);
+  if (!res.ok) throw new Error(`firmware fetch: ${res.status} (run test-harness/fetch-firmware.sh)`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function pickPort() {
+  const granted = await navigator.serial.getPorts();
+  if (granted.length > 0) return granted[0];
+  return navigator.serial.requestPort({ filters: [{ usbVendorId: 0x10c4, usbProductId: 0xea60 }] });
+}
+
+/**
+ * Reads the port as text until `marker` shows up or `ms` passes. If the banner has not appeared after `pokeMs`,
+ * sends Ctrl-B (MicroPython's friendly REPL prints its banner), which also exercises the write path after reset.
+ */
+async function capture(port, marker, ms, pokeMs) {
+  const reader = port.readable.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  const stop = setTimeout(() => reader.cancel(), ms);
+  const poke = setTimeout(async () => {
+    const writer = port.writable.getWriter();
+    await writer.write(new TextEncoder().encode("\r\x02"));
+    writer.releaseLock();
+    log("(sent Ctrl-B)");
+  }, pokeMs);
+  try {
+    while (!text.includes(marker)) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    clearTimeout(stop);
+    clearTimeout(poke);
+    reader.releaseLock();
+  }
+  return text;
+}
+
+async function run() {
+  const result = { steps: {}, ok: false };
+  const t0 = performance.now();
+  const step = (name, extra) => {
+    result.steps[name] = { atMs: Math.round(performance.now() - t0), ...extra };
+    log(`== ${name}`, "ok");
+  };
+  try {
+    const image = await firmware();
+    const port = await pickPort();
+    step("port", { info: port.getInfo() });
+
+    const debugLogging = new URLSearchParams(location.search).has("debug");
+    const transport = new Transport(port, debugLogging);
+    window.__transport = transport;
+    const loader = new ESPLoader({ transport, baudrate: FLASH_BAUD, romBaudrate: BOOT_BAUD, terminal, debugLogging });
+    // main(): DTR/RTS reset into the ROM bootloader, sync, chip detect, stub upload, then switch to FLASH_BAUD.
+    const chip = await loader.main("default_reset");
+    step("sync", { chip });
+
+    const flashStart = performance.now();
+    await loader.writeFlash({
+      fileArray: [{ data: image, address: FLASH_OFFSET }],
+      flashMode: "keep",
+      flashFreq: "keep",
+      flashSize: "keep",
+      // A clean chip makes the boot log deterministic (no leftover filesystem from earlier firmware).
+      eraseAll: true,
+      compress: true,
+      reportProgress: (_i, written, total) => {
+        if (written === total || written % (64 * 1024) < 0x4000) log(`flash ${written}/${total}`);
+      },
+      // esptool-js compares this with the chip's flash MD5 after writing: the verify step.
+      calculateMD5Hash: (bytes) => SparkMD5.ArrayBuffer.hash(bytes),
+    });
+    const flashSeconds = (performance.now() - flashStart) / 1000;
+    step("flash+verify", { bytes: image.length, seconds: Number(flashSeconds.toFixed(1)), baud: FLASH_BAUD });
+
+    // Back to the application: reopen at the boot log's baud, then pulse EN (RTS) with IO0 (DTR) released.
+    await transport.disconnect();
+    await port.open({ baudRate: BOOT_BAUD });
+    await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+    await sleep(100);
+    const capturing = capture(port, BOOT_MARKER, 15000, 5000);
+    await port.setSignals({ requestToSend: false });
+    const bootLog = await capturing;
+    await port.close();
+    log(bootLog);
+    const booted = bootLog.includes(BOOT_MARKER);
+    step("boot log", { chars: bootLog.length, marker: booted, excerpt: bootLog.slice(-400) });
+    result.ok = booted;
+  } catch (err) {
+    result.error = `${err?.name}: ${err?.message}`;
+    log(result.error, "bad");
+  }
+  log(result.ok ? "PASS" : "FAIL", result.ok ? "ok" : "bad");
+  await report(result);
+}
+
+document.getElementById("go").onclick = () => void run();
+if (new URLSearchParams(location.search).has("auto")) void run();
+</script>
