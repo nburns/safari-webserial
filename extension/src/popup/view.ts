@@ -1,6 +1,5 @@
 import type { GrantEntry } from "../protocol";
 import type { ChooserView, ManageView, PopupController, View } from "./model";
-import { originLabel } from "./origin";
 
 // Thin DOM shell over PopupController. Text from the app (device names, origins, errors) is only ever set as
 // textContent, never parsed as HTML.
@@ -32,16 +31,12 @@ function usbIds(grant: GrantEntry): string | null {
   return `USB ${hex(grant.usbVendorId)}:${hex(grant.usbProductId)}`;
 }
 
-/**
- * One-line origin: the scheme stays, the host truncates from its start (CSS), the full origin is the tooltip.
- * The host span is right-to-left so it overflows at its start; the LRMs keep "[::1]:8443" in LTR order.
- */
+/** Origins wrap rather than truncate; only a pathological one is clamped (CSS), with the full text as tooltip. */
 function originText(origin: string, tag: "span" | "h3" | "p" = "span"): HTMLElement {
-  const { scheme, host } = originLabel(origin);
-  return h(tag, { class: "origin", title: origin }, h("span", { class: "scheme" }, scheme), h("span", { class: "host" }, `\u200E${host}\u200E`));
+  return h(tag, { class: "origin", title: origin }, origin);
 }
 
-/** A single-line row label: primary text, then subdued secondary text that truncates first. */
+/** Name and detail share a line when both fit; otherwise the detail drops to its own line below. */
 function rowLabel(name: string, detail: string): HTMLElement {
   return h("span", { class: "label", title: detail === "" ? name : `${name}\n${detail}` }, h("span", { class: "name" }, name), detail !== "" && h("span", { class: "detail" }, detail));
 }

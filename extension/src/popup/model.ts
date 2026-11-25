@@ -1,5 +1,4 @@
 import { BridgeError, type ChooserDevice, type GrantEntry, type UiBody, type UiResult, type UiType } from "../protocol";
-import { originLabel } from "./origin";
 
 export type UiCall = <T extends UiType>(type: T, body: UiBody<T>) => Promise<UiResult<T>>;
 
@@ -54,7 +53,7 @@ export interface ControllerDeps {
 
 /** Host of an origin for headlines ("example.com wants to connect…"). */
 function hostOf(origin: string): string {
-  return originLabel(origin).host;
+  return new URL(origin).host;
 }
 
 function describe(err: unknown): string {

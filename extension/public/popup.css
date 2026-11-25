@@ -49,24 +49,30 @@ ul { list-style: none; margin: 0; padding: 0; }
 .empty { padding: 6px 0; }
 button { font: -apple-system-body; font-size: 13px; }
 
-/* One line: the scheme stays, the host is cut from its start so the domain and port stay readable. */
+/* Everything stays readable: text wraps, and only a pathological length (over two lines) is clamped, with the
+   full text in the tooltip. */
+.origin, .label .name, .label .detail {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .origin {
-  display: flex;
   min-width: 0;
+  /* Fill each line before breaking: a host's hyphens would otherwise leave short lines and clamp sooner. */
+  word-break: break-all;
   font-size: 11px;
   line-height: 14px;
   color: var(--secondary);
-  white-space: nowrap;
   -webkit-user-select: text;
   user-select: text;
 }
-.origin .scheme { flex: none; }
-.origin .host { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 
-/* Name first, then the subdued detail, which gives up its space before the name does. */
-.label { display: flex; align-items: baseline; gap: 6px; flex: 1 1 auto; min-width: 0; white-space: nowrap; }
-.label .name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.label .detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Name and detail share a line when both fit; otherwise the detail wraps to its own line below the name. */
+.label { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; flex: 1 1 auto; min-width: 0; }
+.label .name { flex: 0 1 auto; max-width: 100%; }
+.label .detail { flex: 0 1 auto; max-width: 100%; line-height: 14px; }
 
 /* Chooser */
 .chooser header { margin-bottom: 8px; }
@@ -94,7 +100,7 @@ button { font: -apple-system-body; font-size: 13px; }
   padding: 4px;
 }
 .devices:focus-visible { outline: -webkit-focus-ring-color auto 3px; }
-.device { display: flex; align-items: center; height: 24px; padding: 0 6px; border-radius: 4px; }
+.device { display: flex; align-items: center; min-height: 24px; padding: 3px 6px; border-radius: 4px; }
 .device[aria-selected="true"] { background: var(--unfocused-selected); }
 .devices:focus .device[aria-selected="true"] { background: var(--selected); color: var(--selected-text); }
 .devices:focus .device[aria-selected="true"] .detail { color: var(--selected-text); opacity: 0.85; }
@@ -121,7 +127,7 @@ button.destructive { color: var(--danger); }
 .site { padding: 4px 0; border-top: 1px solid var(--separator); }
 .site:first-child { border-top: 0; padding-top: 0; }
 .site > .origin { font-weight: 600; margin: 2px 0 1px; }
-.row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 24px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 24px; padding: 2px 0; }
 .row > .label { flex: 1 1 0; }
 .row > .origin { flex: 1 1 0; font-size: 13px; line-height: 16px; color: CanvasText; }
 .confirm { flex-basis: 100%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 4px; }

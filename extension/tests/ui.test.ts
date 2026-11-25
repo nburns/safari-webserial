@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChooserTracker, isPopupSender, serveUiPort } from "../src/background/ui";
 import { PopupController, type View } from "../src/popup/model";
 import { UiClient } from "../src/popup/client";
-import { originLabel } from "../src/popup/origin";
 import {
   BridgeError,
   CALL_TYPES,
@@ -326,14 +325,6 @@ describe("PopupController management", () => {
     await t.c.start();
     await t.c.revoke(port);
     expect(t.calls.filter((c) => c.type === "ui.revoke")).toHaveLength(1);
-  });
-});
-
-describe("origin labels", () => {
-  test("keep the scheme apart from the host, so start-truncating the host never hides plain HTTP", () => {
-    expect(originLabel("http://ha.lan:8123")).toEqual({ scheme: "http://", host: "ha.lan:8123" });
-    expect(originLabel("https://a.example")).toEqual({ scheme: "https://", host: "a.example" });
-    expect(originLabel("https://[::1]:8443")).toEqual({ scheme: "https://", host: "[::1]:8443" });
   });
 });
 
