@@ -30,8 +30,8 @@ const STATUS = ["PASS", "FAIL", "TIMEOUT", "NOTRUN", "PRECONDITION_FAILED"];
 
 function runFile(file: string): Promise<{ results: Result[]; harness: { status: number; message: string | null } }> {
   const service = new FakeSerialService();
-  const serial = createSerial({ transport: service, isDetached: () => false });
   const activation = { isActive: false, hasBeenActive: false };
+  const serial = createSerial({ transport: service, isDetached: () => false, hasActivation: () => activation.isActive });
   const context = createContext({
     console,
     setTimeout,
@@ -102,6 +102,12 @@ function runFile(file: string): Promise<{ results: Result[]; harness: { status: 
     // automation.js keeps the fake in a global `let`; a later classic script can assign it.
     context["__fake"] = service;
     runInContext("fakeSerialService = __fake;", context);
+    // automation.js's trustedClick() needs a document and a real click; here it grants transient activation.
+    context["__activate"] = () => {
+      activation.isActive = true;
+      setTimeout(() => (activation.isActive = false), 50);
+    };
+    runInContext("trustedClick = async () => __activate();", context);
     runInContext(source, context, { filename: join(CHROMIUM, file) });
   });
 }
@@ -117,7 +123,9 @@ function resolveScript(path: string): string {
   return join(CHROMIUM, path);
 }
 
-const files = readdirSync(CHROMIUM).filter((f) => f.endsWith(".any.js"));
+/** Window tests that need nothing but a click, which the trustedClick stand-in provides. */
+const WINDOW_TESTS = ["serial_requestPort.https.window.js"];
+const files = readdirSync(CHROMIUM).filter((f) => f.endsWith(".any.js") || WINDOW_TESTS.includes(f));
 
 describe("Chromium wpt_internal/serial (Node)", () => {
   for (const file of files) {

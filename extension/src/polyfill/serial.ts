@@ -48,6 +48,7 @@ interface SerialState {
   /** Ports whose forget() ran in this document: their late events are not news to the page. */
   forgotten: Set<string>;
   isDetached: () => boolean;
+  hasActivation: () => boolean;
 }
 
 interface PortSlots {
@@ -167,8 +168,7 @@ export class Serial extends EventTarget {
       const state = serialState(this);
       const filters = requestOptions(options);
       if (state.isDetached()) throw domException("NotSupportedError", "The document is detached.");
-      const activation = (navigator as { userActivation?: { isActive: boolean } }).userActivation;
-      if (activation?.isActive !== true) {
+      if (!state.hasActivation()) {
         throw domException("SecurityError", "Must be handling a user gesture to show a permission request.");
       }
       startWatching(state);
@@ -739,6 +739,10 @@ webidlShape(SerialPort, [
   "close",
   "forget",
 ]);
+// Optional arguments do not count toward a WebIDL operation's length.
+for (const op of [Serial.prototype.requestPort, SerialPort.prototype.setSignals]) {
+  Object.defineProperty(op, "length", { value: 0, configurable: true });
+}
 for (const ctor of [Serial, SerialPort]) {
   Object.defineProperty(ctor, "length", { value: 0, configurable: true });
   // The overrides that route events through the port -> serial path keep EventTarget's look.
@@ -752,6 +756,8 @@ export interface InstallOptions {
   transport: SerialTransport;
   /** Defaults to "the document has no browsing context any more". */
   isDetached?: () => boolean;
+  /** Defaults to navigator.userActivation.isActive (missing UserActivation fails closed). */
+  hasActivation?: () => boolean;
 }
 
 /** Creates the Serial singleton; `install` exposes it, tests use it directly. */
@@ -774,6 +780,9 @@ export function createSerial(opts: InstallOptions): Serial {
     watching: false,
     forgotten: new Set(),
     isDetached: opts.isDetached ?? (() => typeof document !== "undefined" && document.defaultView === null),
+    hasActivation:
+      opts.hasActivation ??
+      (() => (navigator as { userActivation?: { isActive: boolean } }).userActivation?.isActive === true),
   };
   serialSlots.set(serial, state);
   return serial;

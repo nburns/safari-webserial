@@ -116,7 +116,7 @@ function start(): void {
 /** True unless this is a cross-origin frame (which the background refuses anyway; ADR 0009). */
 function sameOriginAsTop(): boolean {
   try {
-    return window.top === window || window.top?.location.origin === location.origin;
+    return window.top === window || window.top?.origin === self.origin;
   } catch {
     return false;
   }
@@ -147,7 +147,7 @@ function insecureOriginAllowed(): Promise<boolean> {
 
 // Opaque origins (sandboxed frames, data:) never get the bridge. Secure contexts get it synchronously at
 // document_start; plain-HTTP pages only after the background confirms an explicit exception (ADR 0002).
-if (location.origin !== "null") {
+if (self.origin !== "null") {
   if (window.isSecureContext) {
     start();
   } else if (sameOriginAsTop()) {

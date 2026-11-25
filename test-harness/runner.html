@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web Serial WPT</title>
+<style>
+  body { font: 13px system-ui, sans-serif; margin: 16px; }
+  table { border-collapse: collapse; }
+  td { padding: 2px 8px; border-bottom: 1px solid #ddd; vertical-align: top; }
+  .PASS { color: #070; } .FAIL, .TIMEOUT, .ERROR { color: #b00; } .NOTRUN { color: #777; }
+  /* Kept in view: WebKit throttles timers in off-screen frames, which the fake's task hops depend on. */
+  iframe { position: fixed; top: 8px; right: 8px; width: 480px; height: 320px; border: 1px solid #ccc; background: #fff; }
+</style>
+<h1>Web Serial WPT (localhost harness)</h1>
+<p>Automatic tests run in the frame at the top right; keep this tab in front (Safari throttles background tabs). Tests marked <b>click</b> need a trusted click: open them top level.</p>
+<button id="run">Run automatic tests</button>
+<pre id="summary"></pre>
+<table id="results"></table>
+<iframe id="frame"></iframe>
+<script>
+"use strict";
+// Tests whose testdriver.click() waits for a real (trusted) click.
+const NEEDS_CLICK = [/serial_requestPort/, /requestPort\/sandboxed_iframe/];
+const STATUS = ["PASS", "FAIL", "TIMEOUT", "NOTRUN", "PRECONDITION_FAILED"];
+const PER_TEST_MS = 30000;
+const table = document.getElementById("results");
+const frame = document.getElementById("frame");
+const all = {};
+
+function row(test, html) {
+  let tr = document.getElementById(test);
+  if (!tr) {
+    tr = table.insertRow();
+    tr.id = test;
+  }
+  tr.innerHTML = html;
+}
+
+function runOne(test) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      resolve({ test, harness: { status: 2, message: "harness timeout" }, tests: [] });
+    }, PER_TEST_MS);
+    function onMessage(event) {
+      if (event.data?.type !== "wpt-result" || event.data.result.test !== test) return;
+      clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+      resolve(event.data.result);
+    }
+    window.addEventListener("message", onMessage);
+    frame.src = test;
+  });
+}
+
+function show(result) {
+  all[result.test] = result;
+  const lines = result.tests.map((t) => {
+    const s = STATUS[t.status];
+    return `<div class="${s}">${s}: ${t.name.replace(/</g, "&lt;")}${t.message ? ` <i>${String(t.message).replace(/</g, "&lt;")}</i>` : ""}</div>`;
+  });
+  const harness = result.harness.status === 0 ? "" : `<div class="ERROR">HARNESS ${result.harness.status}: ${result.harness.message}</div>`;
+  row(result.test, `<td><a href="${result.test}">${result.test}</a></td><td>${harness}${lines.join("")}</td>`);
+  const counts = {};
+  let files = 0;
+  for (const r of Object.values(all)) {
+    files++;
+    if (r.harness.status !== 0) counts.HARNESS_ERROR = (counts.HARNESS_ERROR ?? 0) + 1;
+    for (const t of r.tests) counts[STATUS[t.status]] = (counts[STATUS[t.status]] ?? 0) + 1;
+  }
+  document.getElementById("summary").textContent = JSON.stringify({ files, ...counts });
+}
+
+fetch("/tests.json").then((r) => {
+  if (!r.ok) throw new Error(`tests.json: ${r.status}`);
+  return r.json();
+}).then((tests) => {
+  for (const t of tests) {
+    const click = NEEDS_CLICK.some((re) => re.test(t));
+    row(t, `<td><a href="${t}">${t}</a></td><td>${click ? "<b>click</b>" : ""}</td>`);
+  }
+  document.getElementById("run").onclick = async () => {
+    for (const t of tests) {
+      if (NEEDS_CLICK.some((re) => re.test(t))) continue;
+      show(await runOne(t));
+    }
+    document.getElementById("summary").dataset.done = "1";
+  };
+});
+</script>

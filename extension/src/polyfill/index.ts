@@ -55,7 +55,8 @@ class DeferredCaller implements Caller {
   }
 }
 
-if (location.origin !== "null") {
+// self.origin, not location.origin: a sandboxed frame keeps its URL's location.origin but has an opaque origin.
+if (self.origin !== "null") {
   const caller = new DeferredCaller();
   // Spec [SecureContext]: secure pages get navigator.serial before any of their scripts run. Insecure pages get
   // it only once the content script's handshake proves the user excepted the origin (ADR 0002, ADR 0012).
