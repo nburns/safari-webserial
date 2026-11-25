@@ -1,6 +1,6 @@
 # ADR 0010: The app is an accessory agent; Finder launches hand off to it
 
-Status: accepted (2026-11-24)
+Status: accepted (2026-11-24); amended by ADR 0011 (no windows: the chooser panel, management window, main menu and `showManager` handoff are gone; a Finder launch shows one alert pointing to the toolbar button). The agent/interactive role split stands.
 
 ## Context
 

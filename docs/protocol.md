@@ -1,6 +1,6 @@
 # Bridge protocol
 
-Version 2 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
+Version 3 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
 
 ```
 page world (polyfill)  ──MessagePort──  content script  ──runtime.Port──  background
@@ -9,13 +9,15 @@ page world (polyfill)  ──MessagePort──  content script  ──runtime.Po
                                                                      "native" envelope (JSON)
                                                                              │
                                           app (Bridge) ──XPC (same JSON)── appex (opaque relay)
+
+toolbar popup  ──runtime.Port "webserial-ui"──  background  (ui.* requests, same native envelope)
 ```
 
 ## Principles
 
 - Strict validation on every hop that receives from a less trusted one: content script (from the page), background (from the content script), app (from the appex). Unknown fields, unknown types, wrong JSON types, non-integers, out-of-range values and malformed base64 are errors, never ignored.
 - Origins are attached by the background from browser-asserted `sender` metadata (`sender.url`, cross-checked with `sender.origin` when present). Pages never state their own origin. The app keys all state on it: streams, pending choosers, grants and open ports (ADR 0009).
-- Pages never see device lists. The only device data that crosses the bridge is the USB vendor and product ID of a port the origin was granted (`getInfo()`).
+- Pages never see device lists. The only device data that reaches a page is the USB vendor and product ID of a port the origin was granted (`getInfo()`). Device names for the chooser go only to the extension popup, inside a chooser session (ADR 0011).
 - Binary data is standard padded base64 (RFC 4648 section 4) in JSON on every leg. The XPC hop carries the same JSON bytes; the appex does not parse beyond reading `id` to address a relay-failure reply.
 - Every request is idempotent, so any layer may resend it after a timeout or a dropped connection (ADR 0006).
 - The app never pushes. Everything app-to-page is the reply to a request (ADR 0005, ADR 0006).
@@ -47,9 +49,9 @@ Access, checked by the background on every call from browser-asserted metadata o
 ## Native envelope (background ↔ appex ↔ app)
 
 ```
-request  {v: 2, id, type, origin, body}      origin omitted for hello and config only
-reply    {v: 2, id, type: "result", body}
-         {v: 2, id, type: "error", error: {name, message}}
+request  {v: 3, id, type, origin, body}      origin omitted for hello, config and ui.* only
+reply    {v: 3, id, type: "result", body}
+         {v: 3, id, type: "error", error: {name, message}}
 ```
 
 - `id`: positive safe integer, fresh for every send, including resends. A reply whose `id` is unknown (it belongs to an attempt that already timed out) is dropped.
@@ -77,19 +79,42 @@ reply    {v: 2, id, type: "result", body}
 | `port.setSignals` | both | `{port, dataTerminalReady?, requestToSend?, break?}` (at least one) | `{}` |
 | `port.getSignals` | both | `{port}` | `{dataCarrierDetect, clearToSend, ringIndicator, dataSetReady}` |
 
-`info` is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). `config` is the background's own request (no `origin`) and cannot be called from a page.
+`info` is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). `config` is the background's own request (no `origin`) and cannot be called from a page. The `ui.*` types are below.
 
 `stream` is 32 lowercase hex characters (128 random bits) chosen by the page-side polyfill, so `open` is idempotent; the app scopes it to `origin`, so another origin naming the same id sees no stream (same-origin documents share a namespace, as they share a principal). `loopback.open` creates a stream whose written bytes come back on read: the M1 test fixture for flow control, which M2/M4 reuse for serial ports. `stream.close` on an unknown stream succeeds (idempotent).
+
+## Popup channel (`ui.*`)
+
+The toolbar popup (`popup.html`) connects a `runtime.Port` named `"webserial-ui"`. The background accepts it only if `sender.id` is this extension and the sender URL's scheme, host and path equal `runtime.getURL("popup.html")`; any other sender is disconnected. Requests use the call envelope (`{cid, type, body}`); a malformed one drops the port. The background answers `ui.context` itself and forwards the rest as native requests **without** an `origin`. The app rejects a `ui.*` request that carries one (`DataError`), and the page call schema contains no `ui.*` type, so no page or content script can reach these (ADR 0011).
+
+| type | request body | result body |
+| --- | --- | --- |
+| `ui.context` (background only) | `{tabId?}` | `{pendingOrigin: origin \| null}`: the origin waiting on that tab |
+| `ui.state` | `{}` | `{grants: [{port, origin, name, remembered, inUse, usbVendorId?, usbProductId?}], insecureOrigins: [origin], pending: [origin], problems: [string]}` |
+| `ui.revoke` | `{port}` | `{}` |
+| `ui.exception.add` | `{origin}` (plain `http:`, not loopback) | `{}` |
+| `ui.exception.remove` | `{origin}` | `{}` |
+| `ui.chooser.open` | `{origin}` | `{session, origin, devices: [{device, name, detail}], guardMs, ttlMs}` |
+| `ui.chooser.poll` | `{session}` | `{devices}` |
+| `ui.chooser.select` | `{session, device, remember}` | `{}` |
+| `ui.chooser.cancel` | `{session}` | `{}` |
+
+- `ui.chooser.open` is `NotFoundError` unless `origin` has a pending `serial.requestPort`. It returns a fresh `session` token (32 hex, 128 random bits) and the devices matching that request's filters under opaque per-session `device` ids (32 hex). Opening again replaces the previous token.
+- The token is valid while polled: without a `ui.chooser.poll` for `ttlMs` (10 s) it expires (`InvalidStateError`); the page's request stays pending and the popup may open again. Poll results reflect hotplug and keep ids stable.
+- `ui.chooser.select` grants only for a live token, at least `guardMs` (500 ms) after it was opened (else `InvalidStateError`), naming a device offered to that token (else `NotFoundError`) that is still present and matches the filters. The page's held `requestPort` then resolves `granted`. `remember` makes the grant persistent.
+- `ui.chooser.cancel` ends the request (`NotFoundError` to the page) and is idempotent. The background cancels every session a popup opened when its port disconnects (the popup closed).
+- `ui.revoke` and `ui.exception.remove` close affected ports before replying, like every revocation. `ui.exception.add` with an https or loopback origin is `DataError`.
+- The background opens the popup (`browser.action.openPopup()`) when a tab's first `requestPort` arrives and badges that tab until it is granted or fails.
 
 ## Ports and grants
 
 The full model is in ADR 0009.
 
 - **Handles.** `port` is 32 lowercase hex characters chosen by the app at random when it creates a grant: one handle per (origin, device). It is not derived from the device, so two origins holding the same device cannot correlate their handles. Re-granting a device an origin already holds returns the same handle. A handle another origin holds is `NotFoundError` (`port.open`) or `InvalidStateError` (other calls) as if it did not exist; `port.forget` of a foreign or unknown handle succeeds and does nothing.
-- **requestPort.** `request` is 32 hex characters picked by the polyfill per `requestPort()` call. The first request opens the native chooser (ADR 0009); like a read, it is held up to `min(waitMs, maxWaitMs)` and answered `{status: "pending"}` until the user decides, and the polyfill re-polls with the same `request` (re-polls and resends attach to the same chooser; a finished request keeps its answer for 60 s). Dismissing the chooser is `NotFoundError` ("No port selected by the user."). One pending chooser per origin: another `request` from the same origin meanwhile is `InvalidStateError`; other origins' choosers queue. A chooser nobody has re-polled for 45 s is closed (the page went away). Filters are matched natively before anything is shown; malformed filters (`{}`, `usbProductId` without `usbVendorId`) are `DataError` here, since the polyfill raises the spec's `TypeError` first.
+- **requestPort.** `request` is 32 hex characters picked by the polyfill per `requestPort()` call. The first request creates a chooser session and opens the toolbar popup (ADR 0011); like a read, it is held up to `min(waitMs, maxWaitMs)` and answered `{status: "pending"}` until the user decides, and the polyfill re-polls with the same `request` (re-polls and resends attach to the same chooser; a finished request keeps its answer for 60 s). Dismissing the chooser or closing the popup is `NotFoundError` ("No port selected by the user."). One pending request per origin: another `request` from the same origin meanwhile is `InvalidStateError`; other origins wait in the popup's list. A request nobody has re-polled for 45 s is closed (the page went away); there is no other timeout, so a request whose popup was never opened waits for the user, as in Chrome. Filters are matched natively before anything is shown; malformed filters (`{}`, `usbProductId` without `usbVendorId`) are `DataError` here, since the polyfill raises the spec's `TypeError` first.
 - **getPorts** lists the origin's grants whose device is plugged in (spec "available" ports), nothing else.
 - **open/close.** `port.open` opens the device exclusively with the given options (all explicit; the polyfill applies spec defaults) behind the stream id `stream`: `stream.write` sends to the device, `stream.read` returns what it received, with the offset rules below. A resend of a successful open with the same `stream` succeeds again; any other second open is `InvalidStateError`. An unplugged device or an OS failure is `NetworkError`. `port.close` is idempotent; `stream.close` on a port's stream is `InvalidStateError`. Writes are accepted up to a 64 KiB window of bytes not yet in the kernel (`credit`); a device write failure is reported by the next write.
-- **Revocation.** Revoking a grant (management UI, `port.forget`, removing an insecure-origin exception, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
+- **Revocation.** Revoking a grant (`ui.revoke`, `port.forget`, removing an insecure-origin exception, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
 - **M4 gaps.** Non-fatal receive errors (`BreakError`, `FramingError`, `ParityError`, `BufferOverrunError`) are replied once at their position; a lost reply loses the error. M4 makes them resend-safe alongside the polyfill's stream semantics.
 
 ## Negotiation
@@ -124,7 +149,7 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 Built only with `WEBSERIAL_DEV=1` (`make install` passes it to both the extension and the app); release builds contain neither.
 
 - Page: `window.__webserialDev` on every page the polyfill serves, with `call(type, body)` for raw bridge calls and the M1 measurement helpers.
-- App: the chooser can be answered unattended for end-to-end tests. `defaults write io.burns.WebSerial WSDevChooserAutoSelect <value>` where `<value>` is a device path (`/dev/cu.usbserial-0001`), `first`, or `cancel`; `defaults write io.burns.WebSerial WSDevChooserRemember -bool true` makes the grant persistent. The chooser still appears and the hook acts like a user after the input guard. `defaults delete io.burns.WebSerial WSDevChooserAutoSelect` turns it off. Any process running as the user can write these defaults, which is why the hook exists only in dev builds.
+- App: a pending request can be answered unattended for end-to-end tests, through the same `ui.chooser.open`/`select`/`cancel` path the popup uses. `defaults write io.burns.WebSerial WSDevChooserAutoSelect <value>` where `<value>` is a device path (`/dev/cu.usbserial-0001`), `first`, or `cancel`; `defaults write io.burns.WebSerial WSDevChooserRemember -bool true` makes the grant persistent. The popup still opens; the hook opens its own view (retrying if the popup replaces it) and selects after the input guard. `defaults delete io.burns.WebSerial WSDevChooserAutoSelect` turns it off. Any process running as the user can write these defaults, which is why the hook exists only in dev builds.
 
 ## Not yet covered
 

@@ -1,6 +1,6 @@
 # ADR 0009: Permission model: origins, grants, port handles and the chooser
 
-Status: accepted (2026-11-24)
+Status: accepted (2026-11-24); amended by ADR 0011 (the chooser and management UI moved to the extension popup, with chooser sessions enforced natively)
 
 ## Context
 
@@ -17,14 +17,14 @@ M3 puts every serial device behind a user decision. AGENTS.md fixes the invarian
 **Grants.** A grant is (origin, device identity, lifetime). Device identity is SerialCore's `DeviceIdentity` (ADR 0008): USB VID/PID/serial/interface, falling back to location and then path. Re-selecting a device an origin already holds returns the existing grant (upgraded to persistent if asked).
 
 - *Session* grants (the default; "Remember this device" unchecked) live in memory and end when the app exits or when Safari or Safari Technology Preview quits (`NSWorkspace` termination notification). With both browsers running, either quitting ends them all: stricter than tracking each, and the app cannot tell which browser a request came from.
-- *Persistent* grants live in `<App Group container>/Library/Application Support/WebSerial/permissions.json` with the insecure-origin exceptions: mode 0600 in a 0700 directory, written to a fresh `O_EXCL` temporary file, fsynced and renamed over the old one; symlinks and files owned by another user are refused, a looser mode is tightened. A file that fails to decode or validate is moved aside and the store starts empty (grants nothing) and reports the problem in the management window.
+- *Persistent* grants live in `<App Group container>/Library/Application Support/WebSerial/permissions.json` with the insecure-origin exceptions: mode 0600 in a 0700 directory, written to a fresh `O_EXCL` temporary file, fsynced and renamed over the old one; symlinks and files owned by another user are refused, a looser mode is tightened. A file that fails to decode or validate is moved aside and the store starts empty (grants nothing) and reports the problem in the management UI.
 - Removing permission always takes effect in memory, even if saving fails (the failure is shown: the grant could return after a restart). Adding permission is rolled back if it cannot be saved.
 
 **Port handles.** The handle a page holds is the grant's id: 128 random bits made when the grant is created, never derived from the device. Two origins holding the same device get unrelated handles, so handles cannot be used to correlate origins or fingerprint hardware. Pages learn only the handle and, through `getInfo()`, USB VID/PID (spec). Paths, serial numbers and product strings stay native.
 
 **getPorts** returns the origin's grants whose identity matches a device that is present now (spec "available" ports); a replugged device returns under its old handle.
 
-**Chooser.** Native, UI-free core (`ChooserSession`, `ChooserCoordinator` in the Bridge module) with a thin window shell in the app (ADR 0010):
+**Chooser.** Native, UI-free core (`ChooserSession` in the Bridge module). Originally drawn by the app (ADR 0010); since ADR 0011 the extension popup draws it and the app enforces sessions, tokens and the offered list:
 
 - Filters (USB vendor, optional product) are applied before anything is shown; a device outside the filters cannot be selected even programmatically, and the service re-checks the chosen device against the filters before granting.
 - Nothing is preselected, and Connect is ignored for 500 ms after the chooser appears, so a keystroke or click aimed at the page cannot grant access.
@@ -34,11 +34,11 @@ M3 puts every serial device behind a user decision. AGENTS.md fixes the invarian
 
 **Revocation** (management UI, `forget()`, removing an insecure-origin exception, session end) goes through the bridge service, which updates the store and closes the affected ports before returning; held reads and writes on them fail at once with `NetworkError`. Independently, every request on a port re-checks its grant, so a revocation that bypassed the service still takes effect on the next request.
 
-**Insecure origins** (ADR 0002). Exceptions are exact serialized `http://` origins (scheme, host, port), added only in the management window behind a warning; https and loopback origins cannot be added (they never need one). The app enforces exceptions on every request. The background keeps a 10 s cache of the list (`config`), so on plain-HTTP pages the content script can learn whether to hand the polyfill a channel without a native round trip each time; the app never learns which plain-HTTP origins the user visits. Cost: a plain-HTTP page load may wake the background and, at most once per 10 s, start the app to refresh the list.
+**Insecure origins** (ADR 0002). Exceptions are exact serialized `http://` origins (scheme, host, port), added only in the management UI behind a warning; https and loopback origins cannot be added (they never need one). The app enforces exceptions on every request. The background keeps a 10 s cache of the list (`config`), so on plain-HTTP pages the content script can learn whether to hand the polyfill a channel without a native round trip each time; the app never learns which plain-HTTP origins the user visits. Cost: a plain-HTTP page load may wake the background and, at most once per 10 s, start the app to refresh the list.
 
 ## Consequences
 
 - No request type enumerates devices; tests assert it (no ports without a grant, no device data in replies beyond VID/PID).
-- Revoking access mid-transfer is immediate and fatal to the transfer; the management window confirms before revoking a port that is in use.
+- Revoking access mid-transfer is immediate and fatal to the transfer; the management UI confirms before revoking a port that is in use.
 - Vendors that reuse one serial number on every unit make those devices indistinguishable to grants (ADR 0008). The service remembers which physical device (registry entry) the user picked for the rest of the session and prefers it on open.
 - Non-fatal receive errors are not yet resend-safe across the bridge; M4 handles them with the polyfill's stream semantics.
