@@ -47,12 +47,15 @@ struct Harness {
 
     init(
         user: User = .ignores, devices: [SerialDevice] = [], limits: BridgeService.Limits = Harness.limits(),
-        grants: GrantStore = GrantStore(file: nil), sites: SiteKeys = .perHost
+        grants: GrantStore = GrantStore(file: nil), sites: SiteKeys = .perHost,
+        activityChanged: (@Sendable (BridgeActivity) -> Void)? = nil
     ) {
         self.grants = grants
         self.devices = StaticDevices(devices)
         self.user = user
-        service = BridgeService(limits: limits, environment: .init(grants: grants, devices: self.devices, sites: sites))
+        var environment = BridgeService.Environment(grants: grants, devices: self.devices, sites: sites)
+        environment.activityChanged = activityChanged
+        service = BridgeService(limits: limits, environment: environment)
     }
 
     static func limits() -> BridgeService.Limits {

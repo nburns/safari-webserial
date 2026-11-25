@@ -99,6 +99,11 @@ public final class GrantStore: @unchecked Sendable {
 
     // MARK: Reading
 
+    /// Grants held only in memory, which end with this process (ADR 0009).
+    public var sessionGrantCount: Int {
+        lock.withLock { grantsByID.values.count { $0.lifetime == .session } }
+    }
+
     public var loadProblem: String? { lock.withLock { _loadProblem } }
     public var saveProblem: String? { lock.withLock { _saveProblem } }
 

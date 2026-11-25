@@ -54,6 +54,9 @@ public actor BridgeService {
         public var sites: SiteKeys
         /// Called with the origin whenever a new requestPort starts waiting for the popup (dev hook only).
         public var chooserRequested: (@Sendable (String) -> Void)?
+        /// Called on the service's executor whenever `activity` changes; the app decides from it when to hand
+        /// memory back and when to exit (ADR 0014).
+        public var activityChanged: (@Sendable (BridgeActivity) -> Void)?
 
         public init(
             grants: GrantStore, devices: any DeviceSource, problems: [String] = [], sites: SiteKeys = .perHost,
@@ -206,6 +209,7 @@ public actor BridgeService {
     private var deviceObserver: UUID?
     /// Requests being worked on, per site (ADR 0013).
     private var inFlight: [String: Int] = [:]
+    private var publishedActivity = BridgeActivity()
 
     public init(limits: Limits = Limits(), environment: Environment = .inert()) {
         self.limits = limits
@@ -215,6 +219,7 @@ public actor BridgeService {
     /// One request in, one reply out. `client` identifies the XPC peer it came through (the appex process of
     /// one browser), so that browser's streams can be closed when it quits; tests may leave it out.
     public func handle(_ json: Data, client: ClientID = .local) async -> Data {
+        defer { publishActivity() }
         switch Envelope.parse(json) {
         case let .failure(failure):
             // id 0 is never valid, so the extension drops a reply it cannot route and its request times out.
@@ -244,6 +249,19 @@ public actor BridgeService {
     // MARK: Management
 
     public var connectedPorts: Set<PortID> { Set(connections.keys) }
+
+    public var activity: BridgeActivity {
+        BridgeActivity(
+            openStreams: streams.count + openings.count, pendingChoosers: choices.values.count { $0.result == nil },
+            sessionGrants: env.grants.sessionGrantCount)
+    }
+
+    private func publishActivity() {
+        let now = activity
+        guard now != publishedActivity else { return }
+        publishedActivity = now
+        env.activityChanged?(now)
+    }
 
     /// Revokes one grant and closes its port before returning. A save failure is rethrown after the
     /// revocation took effect in memory.
@@ -275,6 +293,7 @@ public actor BridgeService {
         }
         for port in closing { await port.close() }
         watchers.wake()
+        publishActivity()
     }
 
     /// Closes every port whose grant is gone or whose origin is no longer allowed, and cancels choosers for
@@ -289,6 +308,7 @@ public actor BridgeService {
         }
         for port in closing { await port.close() }
         watchers.wake()
+        publishActivity()
     }
 
     // MARK: Dispatch
@@ -515,6 +535,7 @@ public actor BridgeService {
                 request: ChooserRequest(origin: key.origin, filters: filters), inputGuard: limits.chooserInputGuard,
                 ttl: limits.chooserViewTTL)
             choices[key] = PendingChoice(session: session, now: clock.now)
+            publishActivity()
             env.chooserRequested?(key.origin)
             Task { [weak self, abandon = limits.chooserAbandonAfter] in
                 while let self, await self.watchChoice(key) {
@@ -569,6 +590,7 @@ public actor BridgeService {
         choice.finishedAt = clock.now
         choice.waiters.wake()
         watchers.wake()
+        publishActivity()
     }
 
     private func forget(origin: String, _ id: PortID) async throws(BridgeError) {
@@ -735,6 +757,7 @@ public actor BridgeService {
         stream.closeReason = reason
         stream.readers.wake()
         stream.writers.wake()
+        defer { publishActivity() }
         guard let link = stream.serial else { return [] }
         connections[link.grant] = nil
         return [link.port]
