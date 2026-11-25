@@ -20,7 +20,7 @@ jobs:
           cache-dependency-path: extension/package-lock.json
 
       - name: Install tools
-        run: brew install xcodegen shellcheck
+        run: brew install xcodegen shellcheck socat
 
       - name: Install extension dependencies
         working-directory: extension
