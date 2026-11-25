@@ -5,6 +5,8 @@ import { decodeBase64, encodeBase64 } from "../protocol/base64";
 import type { PageBridge } from "./bridge";
 import { StreamReader, StreamWriter, newStreamId } from "./stream";
 
+declare const __WEBSERIAL_BUILD_ID__: string;
+
 function pattern(size: number, seed: number): Uint8Array {
   const out = new Uint8Array(size);
   for (let i = 0; i < size; i++) out[i] = (i * 31 + seed) & 0xff;
@@ -28,6 +30,8 @@ export function installDevHooks(bridge: PageBridge, nonce: string): void {
 
   const hooks = {
     nonce,
+    /** When this polyfill was bundled: Safari can keep running an older copy after a reinstall. */
+    buildId: __WEBSERIAL_BUILD_ID__,
     /** Raw bridge call, for probing the protocol directly. */
     call: <T extends CallType>(type: T, body: CallBody<T>) => bridge.call(type, body),
     info: () => bridge.call("info", {}),
