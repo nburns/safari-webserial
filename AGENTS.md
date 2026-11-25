@@ -25,7 +25,7 @@ SerialCore-only: `cd app/SerialCore && swift test` (needs `socat` for the PTY su
   - Origin identity comes from browser-asserted `sender` metadata in the background script, never from page-supplied data.
   - The native side treats the extension as untrusted input: strict schema validation on every message.
   - The XPC listener validates the connecting process's code signature.
-  - Secure contexts only by default; insecure origins need an explicit per-origin grant made in the extension popup (ADR 0011).
+  - Insecure origins get a warning chooser; grants are the only consent (ADR 0015). The insecure tag is computed natively from the browser-asserted origin, never page-supplied.
   - No network code anywhere in the project.
 - Full Web Serial spec compliance is the target; behavior is defined by https://wicg.github.io/serial/ and verified against the WPT `serial/` suite. Don't invent semantics.
 - The appex is a thin relay (ADR 0001). Serial I/O, grants and every permission decision belong to the main app, a faceless agent. All UI is the extension's toolbar popup (ADR 0011); the app enforces chooser sessions and accepts `ui.*` requests only without a page origin.

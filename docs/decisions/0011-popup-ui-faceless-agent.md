@@ -1,6 +1,6 @@
 # ADR 0011: All UI lives in the extension's toolbar popup; the app is a faceless agent
 
-Status: accepted (2026-11-24). Amends ADR 0009 (chooser and management UI) and ADR 0010 (windows, Finder launch).
+Status: accepted (2026-11-24). Amends ADR 0009 (chooser and management UI) and ADR 0010 (windows, Finder launch). Amended by ADR 0015: `ui.exception.*` and the Insecure Sites group are gone; `ui.chooser.open` tags plain-HTTP origins `insecure`.
 
 ## Context
 

@@ -31,7 +31,7 @@ Priorities, in order: secure/privacy-preserving, robust, fast.
 - Origins come from browser-asserted extension metadata, never from page-supplied data.
 - Grants are per-origin and per-device (USB VID/PID/serial number), for the Safari session by default or remembered if the user chooses, and revocable from the toolbar popup; revoking closes any open connection at once. Pages hold random per-grant port handles and learn only USB vendor/product IDs.
 - Cross-origin frames are refused (Web Serial's permissions policy defaults to `'self'`), and `requestPort()` requires a user gesture, checked outside the page.
-- Secure contexts only by default (matching the spec); explicit per-origin exceptions for plain-HTTP origins (e.g. a LAN Home Assistant) can be granted in the toolbar popup.
+- Plain-HTTP sites (e.g. a LAN Home Assistant) can use the API too, unlike the spec's secure-contexts rule: their chooser warns that anyone who can tamper with the site's traffic could use the device, and granting under that warning is the only consent (ADR 0015).
 - Zero network code. No telemetry, no phone-home.
 
 ## Building
@@ -44,7 +44,7 @@ make test         # extension unit tests + SerialCore tests
 make build-unsigned  # CI-style build without code signing
 ```
 
-To run in Safari: set your team ID and a Developer ID identity in `app/Config/Local.xcconfig` (copy the `.template`), store notarization credentials with `xcrun notarytool store-credentials`, then run `make install` (`NOTARY_PROFILE=<profile>` if yours differs from the Makefile default). It builds a Release app, notarizes and staples it, re-registers the appex with `pluginkit`, and relaunches Safari. Launch WebSerial.app once so it registers its launchd agent, then enable the extension in Safari → Settings → Extensions. WebSerial has no window, Dock icon or menu: sites ask for a port through the WebSerial toolbar button's popup, which also lists and revokes site access and manages insecure-site exceptions. Opening the app again only explains this. Every build Safari loads is notarized; the project does not use Safari's "Allow Unsigned Extensions". `WEBSERIAL_DEV=1 make install` builds the extension with `window.__webserialDev` hooks for driving the bridge from a page.
+To run in Safari: set your team ID and a Developer ID identity in `app/Config/Local.xcconfig` (copy the `.template`), store notarization credentials with `xcrun notarytool store-credentials`, then run `make install` (`NOTARY_PROFILE=<profile>` if yours differs from the Makefile default). It builds a Release app, notarizes and staples it, re-registers the appex with `pluginkit`, and relaunches Safari. Launch WebSerial.app once so it registers its launchd agent, then enable the extension in Safari → Settings → Extensions. WebSerial has no window, Dock icon or menu: sites ask for a port through the WebSerial toolbar button's popup, which also lists and revokes site access. Opening the app again only explains this. Every build Safari loads is notarized; the project does not use Safari's "Allow Unsigned Extensions". `WEBSERIAL_DEV=1 make install` builds the extension with `window.__webserialDev` hooks for driving the bridge from a page.
 
 ## Layout
 

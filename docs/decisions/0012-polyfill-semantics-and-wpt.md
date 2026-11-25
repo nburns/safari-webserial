@@ -57,7 +57,7 @@ M4 implements `navigator.serial` in the page (`extension/src/polyfill/serial.ts`
 | `about:blank`/`srcdoc` frames | Inherit the parent's API | No `navigator.serial` | The extension does not inject into them (no `match_about_blank`). Same-origin frames can use `parent.navigator.serial`. |
 | Cross-origin iframes | Allowed when delegated with `allow="serial"` | Refused (`SecurityError`) | The background cannot see the `allow` attribute (ADR 0009). |
 | Permissions Policy header (`Permissions-Policy: serial=()`) | Disables the API | Ignored | Neither the page nor the extension can read a document's effective policy in Safari (no `document.featurePolicy`, no header access). |
-| Insecure-origin exceptions (ADR 0002) | n/a (Chrome: secure contexts only) | `navigator.serial` appears after an async check, so page scripts that run first may not see it | The exception lookup is asynchronous. |
+| Insecure contexts (plain-HTTP pages) | `[SecureContext]`: no `navigator.serial` | Exposed like on secure pages; the chooser carries a warning and a grant is the only consent | User decision (ADR 0015): allowing an insecure site is the same decision as granting it a device. Loopback origins count as secure. |
 | Events' `isTrusted` | `true` | `false` | Script-dispatched. |
 | Bluetooth RFCOMM ports | Supported | Never offered. Filters naming only Bluetooth service classes: `requestPort()` rejects `NotFoundError`. Assigned-number names are not resolved, so only UUIDs and 16/32-bit aliases are valid. | No Bluetooth serial support in the app. |
 | `bufferSize` | Implementation-defined maximum | 16 MiB (Chrome's limit) | |

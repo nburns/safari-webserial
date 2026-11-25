@@ -1,6 +1,6 @@
 # ADR 0009: Permission model: origins, grants, port handles and the chooser
 
-Status: accepted (2026-11-24); amended by ADR 0011 (the chooser and management UI moved to the extension popup, with chooser sessions enforced natively)
+Status: accepted (2026-11-24); amended by ADR 0011 (the chooser and management UI moved to the extension popup, with chooser sessions enforced natively) and ADR 0015 (no insecure-origin exceptions: plain-HTTP origins get a warning chooser and the grant is the only consent; the **Insecure origins** section below is historical)
 
 ## Context
 

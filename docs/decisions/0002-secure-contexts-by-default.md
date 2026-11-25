@@ -1,6 +1,6 @@
 # ADR 0002: Secure contexts only by default, explicit per-origin exceptions
 
-Status: accepted (2026-11-24)
+Status: accepted (2026-11-24); amended by ADR 0015, which removes the per-origin exception: plain-HTTP origins get `navigator.serial`, their chooser warns, and the grant is the only consent
 
 ## Context
 
