@@ -9,7 +9,6 @@ import {
   type NativeBody,
   parseCallRequest,
 } from "../protocol";
-import { InsecureExceptions } from "./exceptions";
 import { NativeLink } from "./native";
 import { crossOriginFrameError, senderOrigin } from "./origin";
 import { PageRegistry } from "./pages";
@@ -32,7 +31,6 @@ const link = new NativeLink({
   bucket,
   laneOf: (origin) => siteOf(origin, suffixes),
 });
-const exceptions = new InsecureExceptions(() => link.request("config", {}, null));
 const tracker = new ChooserTracker((tabId, waiting) => {
   browser.action.setBadgeText({ tabId, text: waiting ? "1" : "" }).catch((err: unknown) => console.warn("[webserial] badge", err));
 });
@@ -65,14 +63,6 @@ async function handle(req: CallRequest, origin: string, tabId: number | undefine
   }
 }
 
-/** Why this frame may not use Web Serial, or null. Checked per call so exception changes apply. */
-async function accessError(sender: browser.runtime.MessageSender | undefined, origin: string): Promise<BridgeError | null> {
-  const frame = crossOriginFrameError(sender, origin);
-  if (frame !== null) return frame;
-  // Secure contexts only (ADR 0002), unless the user excepted this plain-HTTP origin in the app.
-  return (await exceptions.allows(origin)) ? null : new BridgeError("SecurityError", "Web Serial requires a secure context");
-}
-
 function toWire(cid: number, err: unknown): CallReply {
   if (err instanceof BridgeError) return { cid, type: "error", error: err.toWire() };
   console.error("[webserial] unexpected error", err);
@@ -94,7 +84,7 @@ browser.runtime.onConnect.addListener((port) => {
       port.disconnect();
       return;
     }
-    serveUiPort(port, { link, tracker, exceptionsChanged: () => exceptions.invalidate() });
+    serveUiPort(port, { link, tracker });
     return;
   }
   if (port.name !== CONTENT_PORT_NAME) {
@@ -193,11 +183,9 @@ browser.runtime.onConnect.addListener((port) => {
     // A content script whose page held ports open across a worker restart declares them again, so they still
     // close when the page goes away. It can only name ports for its own origin, which it could close anyway.
     if (req.type === "ports.held") for (const handle of req.body.ports) opened.add(handle);
-    accessError(port.sender, origin)
-      .then((denied) => {
-        if (denied !== null) throw denied;
-        return handle(req, origin, port.sender?.tab?.id);
-      })
+    // Plain-HTTP origins pass like any other: grants are the only consent, and the chooser warns (ADR 0015).
+    const denied = crossOriginFrameError(port.sender, origin);
+    (denied !== null ? Promise.reject(denied) : handle(req, origin, port.sender?.tab?.id))
       .then(
         (body) => {
           if (req.type === "port.open") opened.add(req.body.port);

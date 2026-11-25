@@ -18,7 +18,7 @@ import {
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -225,20 +225,19 @@ const uiSchemas = {
     object({}),
     object({
       grants: array(grantEntry, 4096),
-      insecureOrigins: array(origin, 4096),
       pending: array(origin, 4096),
       problems: array(text(1000), 64),
     }),
   ),
   "ui.revoke": schema(object({ port: portId }), object({})),
-  "ui.exception.add": schema(object({ origin }), object({})),
-  "ui.exception.remove": schema(object({ origin }), object({})),
   // `origin` names the pending requestPort to show; the reply is the only place a device list ever appears.
   "ui.chooser.open": schema(
     object({ origin }),
     object({
       session,
       origin,
+      // Set by the app from the request's browser-asserted origin: plain HTTP, so the chooser warns (ADR 0015).
+      insecure: flag,
       devices: array(chooserDevice, 256),
       guardMs: integer(0, 60_000),
       ttlMs: integer(1, 600_000),
@@ -262,8 +261,6 @@ export const CALLS = {
 /** Requests on the native leg (background -> appex -> app). */
 export const NATIVE = {
   hello: schema(object({ maxChunkBytes: integer(1, MAX_DATA_BYTES) }), negotiated),
-  // The background's own: plain-HTTP origins the user excepted (ADR 0002).
-  config: schema(object({}), object({ insecureOrigins: array(origin, 4096) })),
   ...sharedSchemas,
   ...portSchemas,
   ...uiSchemas,
@@ -294,11 +291,11 @@ export const NATIVE_TYPES = Object.keys(NATIVE) as NativeType[];
 export const UI_TYPES = Object.keys(UI_CALLS) as UiType[];
 
 /**
- * Native requests originated by a page carry its browser-asserted origin; hello, config and the popup's ui.*
- * are the extension's own.
+ * Native requests originated by a page carry its browser-asserted origin; hello and the popup's ui.* are the
+ * extension's own.
  */
 export function nativeTypeNeedsOrigin(type: NativeType): boolean {
-  return type !== "hello" && type !== "config" && !type.startsWith("ui.");
+  return type !== "hello" && !type.startsWith("ui.");
 }
 
 // Polyfill <-> content <-> background leg.

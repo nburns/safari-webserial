@@ -1,6 +1,6 @@
 # Bridge protocol
 
-Version 6 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
+Version 7 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
 
 ```
 page world (polyfill)  ──MessagePort──  content script  ──runtime.Port──  background
@@ -24,7 +24,7 @@ toolbar popup  ──runtime.Port "webserial-ui"──  background  (ui.* reques
 
 ## Page channel
 
-The content script (isolated world) and the polyfill (MAIN world) are both injected at `document_start`, before any page script runs. In secure contexts the content script hands over the channel at once. On plain-HTTP pages (not cross-origin frames) it first asks the background, with an `info` call, whether the user excepted the origin in the app (ADR 0002); only then does it hand over the channel, so the handshake arrives after page scripts may have started (a page that forges an earlier handshake only talks to itself). The content script creates a `MessageChannel` and posts `{type: "webserial.channel", nonce}` to its own window with `port2` transferred. The polyfill's capture-phase `message` listener claims the first such handshake, stops its propagation, removes itself, and keeps the port in a closure.
+The content script (isolated world) and the polyfill (MAIN world) are both injected at `document_start`, before any page script runs. On every page whose origin is not opaque, plain HTTP included (ADR 0015), the content script hands over the channel at once. The content script creates a `MessageChannel` and posts `{type: "webserial.channel", nonce}` to its own window with `port2` transferred. The polyfill's capture-phase `message` listener claims the first such handshake, stops its propagation, removes itself, and keeps the port in a closure.
 
 - `nonce` is 128 random bits, fresh per document (per navigation). It identifies the channel; the security property comes from the port itself: messages on a `MessagePort` are visible only to its holder, unlike `window.postMessage`, which every listener on the window sees.
 - The content script never listens to `window` messages, so page scripts cannot inject into the relay.
@@ -44,18 +44,18 @@ reply    {cid, type: "result", body}
 Access, checked by the background on every call from browser-asserted metadata only:
 
 - Frames: a frame whose origin differs from its tab's top-level origin (`sender.tab.url`) gets `SecurityError`. The spec's permissions policy defaults to `'self'`; the background cannot see an embedder's `allow="serial"`, so cross-origin frames are refused outright (ADR 0009). A sub-frame whose top-level URL is unknown is refused too.
-- Secure contexts: potentially trustworthy origins pass. Plain-HTTP origins pass only if listed by the app's `config` (cached for 10 s). The app enforces the same rule on every request; the background's copy only spares a round trip.
+- Plain-HTTP origins pass like any other (ADR 0015). What protects a device is its grant, which only the chooser makes; the app tags a plain-HTTP origin's chooser `insecure` so the popup warns.
 
 ## Native envelope (background ↔ appex ↔ app)
 
 ```
-request  {v: 6, id, type, origin, body}      origin omitted for hello, config and ui.* only
-reply    {v: 6, id, type: "result", body}
-         {v: 6, id, type: "error", error: {name, message}}
+request  {v: 7, id, type, origin, body}      origin omitted for hello and ui.* only
+reply    {v: 7, id, type: "result", body}
+         {v: 7, id, type: "error", error: {name, message}}
 ```
 
 - `id`: positive safe integer, fresh for every send, including resends. A reply whose `id` is unknown (it belongs to an attempt that already timed out) is dropped.
-- `origin`: serialized `http(s)` origin, as `URL.origin` produces it. The background and the app each reject origins that are not potentially trustworthy, and not excepted by the user in the app, with `SecurityError` (ADR 0002).
+- `origin`: serialized `http(s)` origin, as `URL.origin` produces it; anything else is `DataError`. Plain-HTTP origins are served like any other (ADR 0015).
 - JSON on the native leg and over XPC is written without escaping `/`, which would otherwise grow base64 by up to 2x. Error messages are capped at 500 characters by the app.
 - A request the app cannot parse gets a `DataError` reply carrying its `id` if the `id` was readable, else `id: 0`, which the extension drops (the request then times out).
 - When the appex cannot reach the app (after one resend over a fresh XPC connection) it replies `NetworkError` itself, with the request's `id` and `v`, so the failure is final and typed rather than a dropped reply.
@@ -67,7 +67,6 @@ reply    {v: 6, id, type: "result", body}
 | `info` | call | `{}` | `{maxChunkBytes, maxWaitMs}` (from the background's hello) |
 | `ports.held` | call (content script only) | `{ports: [port]}` (at most 256) | `{}` |
 | `hello` | native | `{maxChunkBytes}` (extension ceiling) | `{maxChunkBytes, maxWaitMs}` |
-| `config` | native | `{}` | `{insecureOrigins: [origin]}` |
 | `echo` | both | `{data}` | `{data}` (same bytes) |
 | `loopback.open` | both | `{stream}` | `{credit}` |
 | `stream.write` | both | `{stream, offset, data, waitMs, read?: {offset, maxBytes, errorsSeen?}}` | `{offset, credit, read?: <stream.read result>, readError?: {name, message}}` |
@@ -85,7 +84,7 @@ reply    {v: 6, id, type: "result", body}
 | `port.drain` | both | `{port, offset, waitMs}` | `{drained}` |
 | `serial.watch` | both | `{known: [{port, epoch, connected}] (at most 256), waitMs}` | `{ports: [{port, info, epoch, connected}]}` |
 
-`ports.held` is the content script's own: after its `runtime.Port` reconnects (a new background worker), it re-declares the ports its page holds open, so the new worker still closes them when the page goes away. It is also the answer to the background's `{type: "ports.query"}`, which the background sends to a tab's pages when a navigation starts in it: Safari never disconnects the port of a page whose web process crashed, and a page with open ports that does not answer within 2 s is treated as gone (its ports close). A tab's pages are released when the tab closes, and a new connection from the same frame releases the frame's previous page. The background answers `ports.held` and sends nothing native; the content script refuses it from the page. `info` (the result body field) is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). `config` is the background's own request (no `origin`) and cannot be called from a page. The `ui.*` types are below.
+`ports.held` is the content script's own: after its `runtime.Port` reconnects (a new background worker), it re-declares the ports its page holds open, so the new worker still closes them when the page goes away. It is also the answer to the background's `{type: "ports.query"}`, which the background sends to a tab's pages when a navigation starts in it: Safari never disconnects the port of a page whose web process crashed, and a page with open ports that does not answer within 2 s is treated as gone (its ports close). A tab's pages are released when the tab closes, and a new connection from the same frame releases the frame's previous page. The background answers `ports.held` and sends nothing native; the content script refuses it from the page. `info` (the result body field) is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). The `ui.*` types are below.
 
 `stream` is 32 lowercase hex characters (128 random bits) chosen by the page-side polyfill, so `open` is idempotent; the app scopes it to `origin`, so another origin naming the same id sees no stream (same-origin documents share a namespace, as they share a principal). `loopback.open` creates a stream whose written bytes come back on read: the M1 test fixture for flow control, which M2/M4 reuse for serial ports. `stream.close` on an unknown stream succeeds (idempotent).
 
@@ -96,20 +95,19 @@ The toolbar popup (`popup.html`) connects a `runtime.Port` named `"webserial-ui"
 | type | request body | result body |
 | --- | --- | --- |
 | `ui.context` (background only) | `{tabId?}` | `{pendingOrigin: origin \| null}`: the origin waiting on that tab |
-| `ui.state` | `{}` | `{grants: [{port, origin, name, remembered, inUse, usbVendorId?, usbProductId?}], insecureOrigins: [origin], pending: [origin], problems: [string]}` |
+| `ui.state` | `{}` | `{grants: [{port, origin, name, remembered, inUse, usbVendorId?, usbProductId?}], pending: [origin], problems: [string]}` |
 | `ui.revoke` | `{port}` | `{}` |
-| `ui.exception.add` | `{origin}` (plain `http:`, not loopback) | `{}` |
-| `ui.exception.remove` | `{origin}` | `{}` |
-| `ui.chooser.open` | `{origin}` | `{session, origin, devices: [{device, name, detail}], guardMs, ttlMs}` |
+| `ui.chooser.open` | `{origin}` | `{session, origin, insecure, devices: [{device, name, detail}], guardMs, ttlMs}` |
 | `ui.chooser.poll` | `{session}` | `{devices}` |
 | `ui.chooser.select` | `{session, device, remember}` | `{}` |
 | `ui.chooser.cancel` | `{session}` | `{}` |
 
 - `ui.chooser.open` is `NotFoundError` unless `origin` has a pending `serial.requestPort`. It returns a fresh `session` token (32 hex, 128 random bits) and the devices matching that request's filters under opaque per-session `device` ids (32 hex). Opening again replaces the previous token.
+- `insecure` is true when the requesting origin is not potentially trustworthy (plain `http:` other than `localhost`, `*.localhost`, `127.0.0.0/8` and `[::1]`). The app computes it from the pending request's origin, which the background took from browser-asserted sender metadata; nothing the page or the popup sends sets it. The popup then shows a warning above the device list, and selecting a device under it is the user's consent (ADR 0015).
 - The token is valid while polled: without a `ui.chooser.poll` for `ttlMs` (10 s) it expires (`InvalidStateError`); the page's request stays pending and the popup may open again. Poll results reflect hotplug and keep ids stable.
 - `ui.chooser.select` grants only for a live token, at least `guardMs` (500 ms) after it was opened (else `InvalidStateError`), naming a device offered to that token (else `NotFoundError`) that is still present and matches the filters. The page's held `requestPort` then resolves `granted`. `remember` makes the grant persistent.
 - `ui.chooser.cancel` ends the request (`NotFoundError` to the page) and is idempotent. The background cancels every session a popup opened when its port disconnects (the popup closed).
-- `ui.revoke` and `ui.exception.remove` close affected ports before replying, like every revocation. `ui.exception.add` with an https or loopback origin is `DataError`.
+- `ui.revoke` closes the affected port before replying, like every revocation.
 - The background opens the popup (`browser.action.openPopup()`) when a tab's first `requestPort` arrives and badges that tab until it is granted or fails.
 
 ## Ports and grants
@@ -122,7 +120,7 @@ The full model is in ADR 0009.
 - **open/close.** `port.open` opens the device exclusively with the given options (all explicit; the polyfill applies spec defaults) behind the stream id `stream`: `stream.write` sends to the device, `stream.read` returns what it received, with the offset rules below. A resend of a successful open with the same `stream` succeeds again; any other second open of the same grant (the same origin in another tab or browser) is `InvalidStateError`. An unplugged device, an OS failure, or a device another origin or program holds open (`EBUSY`/`EWOULDBLOCK`) is `NetworkError`. `port.close` is idempotent; `stream.close` on a port's stream is `InvalidStateError`. Writes are accepted up to a 64 KiB window of bytes not yet in the kernel (`credit`); a device write failure is reported by the next write.
 - **Gone.** A request naming a stream or port the app does not have open (closed by the idle sweep, closed because its browser quit, or lost when the app restarted) is `NetworkError`, so the page's streams end fatally and it can close and reopen, instead of retrying something that will never come back.
 - **Device loss.** When a port's device is unplugged (IOKit removal) or its descriptor fails fatally, the app releases the descriptor and its exclusive hold at once. The stream stays until the page closes the port: reads return what arrived before the loss, then `NetworkError`; every other request on the port is `NetworkError`; `port.close` succeeds.
-- **Revocation.** Revoking a grant (`ui.revoke`, `port.forget`, removing an insecure-origin exception, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
+- **Revocation.** Revoking a grant (`ui.revoke`, `port.forget`, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
 - **Receive errors** (`BreakError`, `FramingError`, `ParityError`, `BufferOverrunError`) are non-fatal and resend-safe. The app records each as a mark at the stream offset where it occurred, numbered from 1 per stream. A `stream.read` reply stops at the first mark the reader has not acknowledged and, once the reader's `offset` reaches it, carries it as `receiveError` with its `index`. The reader acknowledges marks with `errorsSeen` (the highest index it has delivered, default 0) on its next read; a lost reply is recovered by re-reading with the same `offset` and `errorsSeen`. Device loss is still a fatal `NetworkError` reply.
 - **Flush and drain.** `port.flushInput` discards everything received and not yet read, including unacknowledged receive marks, and returns the read cursor and mark index to resume from. `port.flushOutput` discards everything written and not yet transmitted; `offset` is the end of everything the page ever queued, so bytes up to it that arrive later (a resend in flight) are duplicates and never reach the device. It returns the new write cursor. `port.drain` is held (like a read) until every byte before `offset` has been transmitted, answering `{drained: true}`, or `{drained: false}` when the hold expires; `offset` past the write cursor is `InvalidStateError`.
 - **Hotplug** (`serial.watch`). Lists every grant of the origin, plugged in or not, with `connected` and an `epoch` that counts how many times the device came back after being seen absent (by this app run). The request is held until the list differs from `known` (the page's last answer) or the hold expires, so the page learns of connects and disconnects without polling and without seeing anything about devices it was not granted. An empty `known` with `waitMs: 0` fetches the baseline. Duplicate ports in `known` are `DataError`. The app cannot push, so this long-poll is the event path.

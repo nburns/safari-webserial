@@ -7,8 +7,8 @@ import Testing
 
 // Security invariants, tested adversarially against the service the XPC listener serves (ADR 0009, 0011):
 // no device enumeration without a grant, no cross-origin leakage, revocation reaches live connections,
-// insecure origins need an explicit exception, the popup chooser shows and accepts only filtered devices
-// inside a live session, and page requests can never become extension UI requests.
+// plain-HTTP origins get a chooser tagged insecure (ADR 0015), the popup chooser shows and accepts only
+// filtered devices inside a live session, and page requests can never become extension UI requests.
 
 @Suite struct NoEnumerationWithoutGrant {
     @Test func freshOriginSeesNoPortsEvenWithDevicesPresent() async {
@@ -74,7 +74,6 @@ import Testing
 @Suite struct ExtensionUIBoundary {
     @Test(arguments: [
         ("ui.state", #"{}"#), ("ui.revoke", #"{"port": "00000000000000000000000000000000"}"#),
-        ("ui.exception.add", #"{"origin": "http://ha.lan"}"#), ("ui.exception.remove", #"{"origin": "http://ha.lan"}"#),
         ("ui.chooser.open", #"{"origin": "https://a.example"}"#), ("ui.chooser.poll", #"{"session": "00000000000000000000000000000000"}"#),
         ("ui.chooser.cancel", #"{"session": "00000000000000000000000000000000"}"#),
         ("ui.chooser.select", #"{"session": "00000000000000000000000000000000", "device": "00000000000000000000000000000000", "remember": false}"#),
@@ -151,7 +150,7 @@ import Testing
         let chooserB = try! #require(await h.openChooser(originB))
         // B's device id under A's session (and a made-up session) grants nothing.
         #expect(await h.select(chooserA, chooserB.deviceIDs[0]).errorName == "NotFoundError")
-        let forged = OpenedChooser(session: hexID("7"), origin: originA, devices: chooserA.devices)
+        let forged = OpenedChooser(session: hexID("7"), origin: originA, insecure: false, devices: chooserA.devices)
         #expect(await h.select(forged, chooserA.deviceIDs[0]).errorName == "InvalidStateError")
         #expect(h.grants.allGrants.isEmpty)
         // Opening A again (a second popup) replaces its view: the first token stops working.
@@ -241,13 +240,12 @@ import Testing
 }
 
 @Suite struct Revocation {
-    @Test(arguments: ["revoke", "forget", "storeOnly", "exception", "session"])
+    @Test(arguments: ["revoke", "forget", "storeOnly", "session"])
     func revocationEndsALiveConnection(path: String) async throws {
         guard PTYPair.isAvailable else { return }
         let pty = try PTYPair()
-        let origin = path == "exception" ? "http://ha.lan:8123" : originA
+        let origin = originA
         let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
-        if path == "exception" { #expect(await h.ui("ui.exception.add", ["origin": origin]).errorName == nil) }
         let port = try #require(granted(await h.requestPort(origin: origin)))
         #expect(await h.open(port, origin: origin).errorName == nil)
         #expect(((await h.ui("ui.state")).body?["grants"] as? [[String: Any]])?.first?["inUse"] as? Bool == true)
@@ -262,7 +260,6 @@ import Testing
         switch path {
         case "revoke": #expect(await h.ui("ui.revoke", ["port": port]).errorName == nil)
         case "forget": #expect(await h.send("port.forget", origin: origin, ["port": port]).errorName == nil)
-        case "exception": #expect(await h.ui("ui.exception.remove", ["origin": origin]).errorName == nil)
         case "session": await h.service.endSession()
         default: try h.grants.revoke(PortID(raw: port)) // no reconcile: the next request must notice by itself
         }
@@ -304,45 +301,45 @@ import Testing
     }
 }
 
+/// Plain-HTTP origins (ADR 0015): no allowlist. They get the same grant-gated access as any origin, and their
+/// chooser is tagged insecure so the popup warns; granting under that warning is the consent.
 @Suite struct InsecureOrigins {
-    @Test func needExplicitException() async throws {
+    @Test func grantIsTheOnlyConsent() async throws {
         let insecure = "http://homeassistant.local:8123"
         let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
-        for type in ["serial.getPorts", "echo"] {
-            let body: [String: Any] = type == "echo" ? ["data": ""] : [:]
-            #expect(await h.send(type, origin: insecure, body).errorName == "SecurityError")
+        // Served, but nothing to see without a grant.
+        #expect(await h.ports(origin: insecure).isEmpty)
+        let port = try #require(granted(await h.requestPort(origin: insecure)))
+        #expect(await h.ports(origin: insecure).map { $0["port"] as? String } == [port])
+        // The grant is for that exact origin: another port on the same host, or its https twin, holds nothing.
+        for other in ["http://homeassistant.local:8124", "https://homeassistant.local:8123"] {
+            #expect(await h.ports(origin: other).isEmpty, "\(other)")
+            #expect(await h.open(port, origin: other).errorName == "NotFoundError", "\(other)")
         }
-        #expect(await h.requestPort(origin: insecure).errorName == "SecurityError")
-        #expect(await h.ui("ui.exception.add", ["origin": insecure]).errorName == nil)
-        #expect(granted(await h.requestPort(origin: insecure)) != nil)
-        // Only that exact origin: another port or host on the LAN stays blocked.
-        #expect(await h.send("serial.getPorts", origin: "http://homeassistant.local:8124", [:]).errorName == "SecurityError")
-        let config = await h.send("config", origin: nil, [:])
-        #expect(config.body?["insecureOrigins"] as? [String] == [insecure])
-        #expect((await h.ui("ui.state")).body?["insecureOrigins"] as? [String] == [insecure])
     }
 
-    @Test func removingAnExceptionClosesItsPendingChooser() async {
-        let insecure = "http://ha.lan"
+    @Test(arguments: [
+        ("http://homeassistant.local:8123", true), ("http://192.168.2.136:8765", true), ("http://example.com", true),
+        ("http://127.0.0.1.evil.com", true), ("http://localhost.evil.com", true), ("https://a.example", false),
+        ("http://localhost:8080", false), ("http://app.localhost", false), ("http://127.0.0.1:3000", false),
+        ("http://[::1]:80", false),
+    ])
+    func chooserIsTaggedFromTheRequestingOrigin(origin: String, insecure: Bool) async throws {
         let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
-        _ = await h.ui("ui.exception.add", ["origin": insecure])
-        async let reply = h.requestPort(origin: insecure, waitMs: 2000)
-        let chooser = try! #require(await h.openChooser(insecure))
-        _ = await h.ui("ui.exception.remove", ["origin": insecure])
-        #expect(await reply.errorName == "SecurityError")
-        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
+        async let reply = h.requestPort(origin: origin, waitMs: 2000)
+        let chooser = try #require(await h.openChooser(origin))
+        #expect(chooser.insecure == insecure)
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == nil)
+        #expect(granted(await reply) != nil)
     }
 
-    @Test func exceptionsOnlyForPlainHTTP() async {
+    @Test(arguments: ["config", "ui.exception.add", "ui.exception.remove"])
+    func exceptionRequestsAreGone(type: String) async {
         let h = Harness()
-        for bad in ["https://a.example", "http://localhost:8080", "http://127.0.0.1", "ftp://x", "http://a.example/path", "nonsense"] {
-            #expect(await h.ui("ui.exception.add", ["origin": bad]).errorName == "DataError", "\(bad)")
-        }
-        #expect(h.grants.insecureExceptions.isEmpty)
-        let store = GrantStore(file: nil)
-        for bad in ["https://a.example", "http://localhost:8080", "http://127.0.0.1", "ftp://x", "http://a.example/path", "nonsense"] {
-            #expect(throws: GrantStoreError.self, "\(bad)") { try store.addInsecureException(bad) }
-        }
+        let body: [String: Any] = type == "config" ? [:] : ["origin": "http://ha.lan"]
+        #expect(await h.ui(type, body).errorName == "DataError")
+        #expect(await h.send(type, origin: "http://ha.lan", body).errorName == "DataError")
+        #expect((await h.ui("ui.state")).body?["insecureOrigins"] == nil)
     }
 }
 
@@ -446,7 +443,6 @@ extension SerialPort {
         let store = GrantStore(file: file)
         let kept = try store.add(origin: originA, device: usbDevice("/dev/cu.a", registryID: 1, serial: "A"), lifetime: .persistent)
         try store.add(origin: originA, device: usbDevice("/dev/cu.b", registryID: 2, serial: "B"), lifetime: .session)
-        try store.addInsecureException("http://ha.lan:8123")
 
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         #expect(attributes[.posixPermissions] as? Int == 0o600)
@@ -456,8 +452,32 @@ extension SerialPort {
 
         let reloaded = GrantStore(file: file)
         #expect(reloaded.allGrants == [kept])
-        #expect(reloaded.isAllowed(origin: "http://ha.lan:8123"))
         #expect(reloaded.loadProblem == nil)
+    }
+
+    /// Version 1 files also held insecure-origin exceptions (ADR 0002). Loading keeps the grants, including
+    /// an insecure origin's, and rewrites the file without the exceptions (ADR 0015).
+    @Test func version1ExceptionsAreDeletedAndGrantsKept() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent().deletingLastPathComponent()) }
+        let source = GrantStore(file: nil)
+        let grant = try source.add(origin: "http://ha.lan:8123", device: usbDevice("/dev/cu.a", registryID: 1), lifetime: .persistent)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let grantJSON = try JSONSerialization.jsonObject(with: encoder.encode(grant))
+        let v1: [String: Any] = [
+            "version": 1, "grants": [grantJSON],
+            "insecureOrigins": [["origin": "http://ha.lan:8123", "created": "2026-11-24T10:00:00Z"]],
+        ]
+        try GrantStore.writeOwnerOnly(try JSONSerialization.data(withJSONObject: v1), to: file)
+
+        let store = GrantStore(file: file)
+        #expect(store.loadProblem == nil)
+        #expect(store.allGrants == [grant])
+        let rewritten = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        #expect(rewritten["version"] as? Int == 2)
+        #expect(rewritten["insecureOrigins"] == nil)
+        #expect(GrantStore(file: file).allGrants == [grant])
     }
 
     @Test func reselectingADeviceKeepsItsHandle() throws {
@@ -488,7 +508,7 @@ extension SerialPort {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent().deletingLastPathComponent()) }
         let store = GrantStore(file: file)
-        try store.addInsecureException("http://ha.lan")
+        try store.add(origin: originA, device: usbDevice("/dev/cu.a", registryID: 1), lifetime: .persistent)
         chmod(file.path, 0o644)
         _ = GrantStore(file: file)
         #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
@@ -496,7 +516,7 @@ extension SerialPort {
         let link = file.deletingLastPathComponent().appending(path: "link.json")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
         let viaLink = GrantStore(file: link)
-        #expect(viaLink.insecureExceptions.isEmpty)
+        #expect(viaLink.allGrants.isEmpty)
         #expect(viaLink.loadProblem != nil)
     }
 

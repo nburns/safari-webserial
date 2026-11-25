@@ -36,17 +36,16 @@ private let victim = "https://victim.example"
 private let adversary = "https://adversary.example"
 private let canary = Data("VICTIM-CANARY-7f3a9c".utf8)
 
-/// What a page can make the background send, plus the background's own hello and config.
+/// What a page can make the background send, plus the background's own hello.
 private let pageTypes = [
-    "hello", "config", "echo", "loopback.open", "stream.write", "stream.read", "stream.close", "serial.requestPort",
+    "hello", "echo", "loopback.open", "stream.write", "stream.read", "stream.close", "serial.requestPort",
     "serial.getPorts", "serial.watch", "port.forget", "port.open", "port.close", "port.setSignals", "port.getSignals",
     "port.flushInput", "port.flushOutput", "port.drain",
 ]
 /// The popup's requests. They act for the user (revoking a grant is their purpose; ADR 0011), so they are fuzzed
 /// for robustness only, not against the victim's integrity.
 private let uiTypes = [
-    "ui.state", "ui.revoke", "ui.exception.add", "ui.exception.remove", "ui.chooser.open", "ui.chooser.poll",
-    "ui.chooser.select", "ui.chooser.cancel",
+    "ui.state", "ui.revoke", "ui.chooser.open", "ui.chooser.poll", "ui.chooser.select", "ui.chooser.cancel",
 ]
 private let types = pageTypes + uiTypes
 
@@ -97,7 +96,7 @@ struct RequestFuzzer {
             return ["stream": hexID(), "offset": offset(), "maxBytes": pick([1, 4096, 16 << 20]), "waitMs": pick([0, 5, 50]), "errorsSeen": pick([0, 2])]
         case "serial.requestPort":
             return ["request": hexID(), "filters": chance(0.5) ? [] : [["usbVendorId": 0x10C4]], "waitMs": pick([0, 5])]
-        case "serial.getPorts", "config", "ui.state": return [:]
+        case "serial.getPorts", "ui.state": return [:]
         case "serial.watch":
             return ["known": chance(0.5) ? [] : [["port": hexID(), "epoch": pick([0, 1, 7]), "connected": chance(0.5)]], "waitMs": pick([0, 5])]
         case "port.forget", "port.close", "port.getSignals", "port.flushInput", "ui.revoke": return ["port": hexID()]
@@ -107,7 +106,7 @@ struct RequestFuzzer {
         case "port.setSignals": return ["port": hexID(), "dataTerminalReady": chance(0.5), "break": false]
         case "port.flushOutput": return ["port": hexID(), "offset": offset()]
         case "port.drain": return ["port": hexID(), "offset": offset(), "waitMs": pick([0, 5])]
-        case "ui.exception.add", "ui.exception.remove", "ui.chooser.open": return ["origin": pick([adversary, victim, "http://x.lan"])]
+        case "ui.chooser.open": return ["origin": pick([adversary, victim, "http://x.lan"])]
         case "ui.chooser.poll", "ui.chooser.cancel": return ["session": hexID()]
         case "ui.chooser.select": return ["session": hexID(), "device": hexID(), "remember": chance(0.5)]
         default: return [:]
@@ -118,7 +117,7 @@ struct RequestFuzzer {
         let type = pick(candidates)
         var object: [String: Any] = ["v": BridgeProtocol.version, "id": nextID, "type": type, "body": body(type)]
         nextID += 1
-        if !type.hasPrefix("ui."), type != "hello", type != "config" { object["origin"] = adversary }
+        if !type.hasPrefix("ui."), type != "hello" { object["origin"] = adversary }
         return (type, object)
     }
 
@@ -174,7 +173,7 @@ struct RequestFuzzer {
             let depth = pick([100, 1000, 100_000])
             return Data((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
         case 4: return Data(#"{"v":\#(BridgeProtocol.version),"id":1,"type":"echo","origin":"https://a.example","body":{"data":"\#(String(repeating: "A", count: 4 * pick([1, 1000])))=","x":1e999}}"#.utf8)
-        case 5: return Data(#"{"v":\#(BridgeProtocol.version),"id":1,"type":"hello","body":{"maxChunkBytes":1},"type":"config"}"#.utf8)
+        case 5: return Data(#"{"v":\#(BridgeProtocol.version),"id":1,"type":"hello","body":{"maxChunkBytes":1},"type":"ui.state"}"#.utf8)
         case 6: return Data(#"{"v":\#(BridgeProtocol.version),"id":1,"type":"echo","origin":"https://a.example","body":{"data":"𐀀"}}"#.utf8)
         default: return Data(#"{"v":\#(BridgeProtocol.version),"id":1,"type":"\#(pick(types))","body":{"\ud800":1}}"#.utf8)
         }

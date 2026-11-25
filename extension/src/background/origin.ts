@@ -30,19 +30,6 @@ export function senderOrigin(sender: browser.runtime.MessageSender | undefined, 
 }
 
 /**
- * https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy, restricted to http(s).
- * The content script also checks the frame's isSecureContext, which accounts for ancestors.
- */
-export function isPotentiallyTrustworthy(origin: string): boolean {
-  const url = new URL(origin);
-  if (url.protocol === "https:") return true;
-  const host = url.hostname;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "[::1]") return true;
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
-}
-
-/**
  * Web Serial's permissions policy defaults to 'self', so a cross-origin frame has no access unless its
  * embedder delegates it with allow="serial". The background cannot see that attribute, so cross-origin
  * frames are refused outright (stricter than the spec; ADR 0009). Returns the error to report, or null.

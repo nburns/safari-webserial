@@ -35,6 +35,7 @@ enum User {
 struct OpenedChooser {
     let session: String
     let origin: String
+    let insecure: Bool
     let devices: [[String: String]]
     var deviceIDs: [String] { devices.compactMap { $0["device"] } }
 }
@@ -98,7 +99,7 @@ struct Harness {
         for _ in 0..<50 {
             if let body = (await ui("ui.chooser.open", ["origin": origin])).body {
                 return OpenedChooser(
-                    session: body["session"] as! String, origin: body["origin"] as! String,
+                    session: body["session"] as! String, origin: body["origin"] as! String, insecure: body["insecure"] as! Bool,
                     devices: body["devices"] as! [[String: String]])
             }
             try? await Task.sleep(for: .milliseconds(10))

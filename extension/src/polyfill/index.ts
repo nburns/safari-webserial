@@ -12,8 +12,6 @@ const CHANNEL_WAIT_MS = 10_000;
 
 // Runs in the page's MAIN world at document_start, before any page script. Claims the content script's
 // handshake and keeps the channel port private to this closure.
-// On plain-HTTP pages the handshake only comes if the user excepted the origin (ADR 0002), and later
-// (after an async check), so a page script could post a fake one first; it would only be talking to itself.
 function claimChannel(onPort: (port: MessagePort, nonce: string) => void): void {
   const listener = (event: MessageEvent<unknown>): void => {
     if (event.source !== window || !isHandshake(event.data, event.ports)) return;
@@ -58,13 +56,12 @@ class DeferredCaller implements Caller {
 // self.origin, not location.origin: a sandboxed frame keeps its URL's location.origin but has an opaque origin.
 if (self.origin !== "null") {
   const caller = new DeferredCaller();
-  // Spec [SecureContext]: secure pages get navigator.serial before any of their scripts run. Insecure pages get
-  // it only once the content script's handshake proves the user excepted the origin (ADR 0002, ADR 0012).
-  if (window.isSecureContext) install({ transport: new BridgeTransport(caller) });
+  // Before any page script runs, plain HTTP included: unlike the spec's [SecureContext], insecure pages get
+  // navigator.serial too, and their chooser warns (ADR 0015, ADR 0012).
+  install({ transport: new BridgeTransport(caller) });
   claimChannel((port, nonce) => {
     const bridge = new PageBridge(port);
     caller.attach(bridge);
-    if (!window.isSecureContext) install({ transport: new BridgeTransport(caller) });
     if (__WEBSERIAL_DEV__) installDevHooks(bridge, nonce);
   });
 }

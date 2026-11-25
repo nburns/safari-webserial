@@ -3,7 +3,7 @@ import SerialCore
 
 /// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 6
+    public static let version = 7
     /// Most ports one serial.watch may list as known.
     public static let maxKnownPorts = 256
     /// Most filters one requestPort may carry; far more than any real page needs.
@@ -93,12 +93,11 @@ public struct PortFilter: Hashable, Sendable {
 }
 
 public enum Request: Equatable, Sendable {
-    /// The page origin behind the request; nil for the extension's own requests (hello, config, and the
-    /// popup's `ui.*`, which never act for a page).
+    /// The page origin behind the request; nil for the extension's own requests (hello and the popup's
+    /// `ui.*`, which never act for a page).
     public var origin: String? {
         switch self {
-        case .hello, .config, .uiState, .uiRevoke, .uiAddException, .uiRemoveException, .chooserOpen, .chooserPoll,
-             .chooserSelect, .chooserCancel:
+        case .hello, .uiState, .uiRevoke, .chooserOpen, .chooserPoll, .chooserSelect, .chooserCancel:
             nil
         case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
         case let .streamWrite(origin, _, _, _, _, _), let .streamRead(origin, _, _, _, _, _): origin
@@ -111,7 +110,6 @@ public enum Request: Equatable, Sendable {
     }
 
     case hello(maxChunkBytes: Int)
-    case config
     case echo(origin: String, data: Data)
     case loopbackOpen(origin: String, stream: StreamID)
     /// `read`: a read riding on this write (docs/protocol.md, "Write with read"); `waitMs` then holds the read.
@@ -138,8 +136,6 @@ public enum Request: Equatable, Sendable {
     // Extension UI (the toolbar popup; ADR 0011). The background accepts these only from the popup.
     case uiState
     case uiRevoke(port: PortID)
-    case uiAddException(origin: String)
-    case uiRemoveException(origin: String)
     /// `origin` names the pending requestPort to show; it is not the requester of this message.
     case chooserOpen(origin: String)
     case chooserPoll(session: ChooserToken)
@@ -289,19 +285,16 @@ extension Envelope {
 
     /// The extension's own requests: no envelope origin, since no page is behind them.
     private static func parseOwnBody(type: String, fields f: inout Fields) throws(ProtocolViolation) -> Request? {
-        let own = ["hello", "config", "ui.state", "ui.revoke", "ui.exception.add", "ui.exception.remove",
-                   "ui.chooser.open", "ui.chooser.poll", "ui.chooser.select", "ui.chooser.cancel"]
+        let own = ["hello", "ui.state", "ui.revoke", "ui.chooser.open", "ui.chooser.poll", "ui.chooser.select",
+                   "ui.chooser.cancel"]
         guard own.contains(type) else { return nil }
         if f.has("origin") { throw ProtocolViolation(path: "request.origin", detail: "unknown field") }
         var b = try f.object("body")
         let request: Request
         switch type {
         case "hello": request = .hello(maxChunkBytes: try b.integer("maxChunkBytes", min: 1, max: BridgeProtocol.maxDataBytes))
-        case "config": request = .config
         case "ui.state": request = .uiState
         case "ui.revoke": request = .uiRevoke(port: try port(&b))
-        case "ui.exception.add": request = .uiAddException(origin: try b.string("origin", maxLength: 300, matching: originPattern))
-        case "ui.exception.remove": request = .uiRemoveException(origin: try b.string("origin", maxLength: 300, matching: originPattern))
         case "ui.chooser.open": request = .chooserOpen(origin: try b.string("origin", maxLength: 300, matching: originPattern))
         case "ui.chooser.poll": request = .chooserPoll(session: try session(&b))
         case "ui.chooser.select":
@@ -398,27 +391,8 @@ public enum Origin {
         origin.utf8.count <= 300 && (try? originPattern.wholeMatch(in: origin)) != nil
     }
 
-    /// Turns what a user types for an insecure-origin exception ("homeassistant.local:8123",
-    /// "http://ha.lan:8123/dashboard") into a serialized http origin, or nil if it is not a plain-HTTP
-    /// origin that needs one (https and loopback origins are already secure contexts).
-    public static func insecureOrigin(fromUserInput input: String) -> String? {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.contains("://") { text = "http://" + text }
-        guard let components = URLComponents(string: text), components.scheme?.lowercased() == "http",
-              let host = components.host?.lowercased(), !host.isEmpty,
-              components.user == nil, components.password == nil
-        else { return nil }
-        var origin = "http://" + host
-        if let port = components.port, port != 80 {
-            guard (1...65535).contains(port) else { return nil }
-            origin += ":\(port)"
-        }
-        guard isWellFormed(origin), !isPotentiallyTrustworthy(origin) else { return nil }
-        return origin
-    }
-
     /// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy for the http(s) origins the
-    /// schema admits. The background checks this too; the app does not rely on it (ADR 0002).
+    /// schema admits. Grants no access: it only decides whether the chooser warns (ADR 0015).
     public static func isPotentiallyTrustworthy(_ origin: String) -> Bool {
         guard let url = URL(string: origin), let scheme = url.scheme, let host = url.host(percentEncoded: false) else {
             return false

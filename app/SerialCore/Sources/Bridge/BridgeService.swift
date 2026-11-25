@@ -271,12 +271,6 @@ public actor BridgeService {
         _ = try outcome.get()
     }
 
-    public func removeInsecureException(_ origin: String) async throws {
-        let outcome = Result { try env.grants.removeInsecureException(origin) }
-        await reconcile()
-        try outcome.get()
-    }
-
     /// Safari quit: session grants end.
     public func endSession() async {
         env.grants.clearSessionGrants()
@@ -296,15 +290,12 @@ public actor BridgeService {
         publishActivity()
     }
 
-    /// Closes every port whose grant is gone or whose origin is no longer allowed, and cancels choosers for
-    /// disallowed origins. Runs after every management change; requests also re-check on their own.
+    /// Closes every port whose grant is gone. Runs after every management change; requests also re-check on
+    /// their own.
     public func reconcile() async {
         var closing: [SerialPort] = []
-        for (id, key) in connections where env.grants.grant(id, origin: key.origin) == nil || !env.grants.isAllowed(origin: key.origin) {
+        for (id, key) in connections where env.grants.grant(id, origin: key.origin) == nil {
             closing += teardown(key, reason: Self.revoked)
-        }
-        for (key, choice) in choices where choice.result == nil && !env.grants.isAllowed(origin: key.origin) {
-            finishChoice(key, .cancelled)
         }
         for port in closing { await port.close() }
         watchers.wake()
@@ -316,17 +307,11 @@ public actor BridgeService {
     private func perform(_ request: Request, client: ClientID) async throws(BridgeError) -> [String: any Sendable] {
         sweep()
         if let reply = try await performUI(request) { return reply }
-        if let origin = request.origin, !env.grants.isAllowed(origin: origin) {
-            throw BridgeError(.securityError, "Web Serial requires a secure context")
-        }
         switch request {
-        case .uiState, .uiRevoke, .uiAddException, .uiRemoveException, .chooserOpen, .chooserPoll, .chooserSelect,
-             .chooserCancel:
+        case .uiState, .uiRevoke, .chooserOpen, .chooserPoll, .chooserSelect, .chooserCancel:
             preconditionFailure("handled by performUI")
         case let .hello(maxChunkBytes):
             return ["maxChunkBytes": min(maxChunkBytes, limits.maxChunkBytes), "maxWaitMs": limits.maxWaitMs]
-        case .config:
-            return ["insecureOrigins": env.grants.insecureExceptions.map(\.origin)]
         case let .echo(_, data):
             return ["data": data.base64EncodedString()]
         case let .loopbackOpen(origin, id):
@@ -428,23 +413,6 @@ public actor BridgeService {
                 log.error("revocation could not be saved: \(String(describing: error), privacy: .public)")
             }
             return [:]
-        case let .uiAddException(origin):
-            guard origin.hasPrefix("http://"), !Origin.isPotentiallyTrustworthy(origin) else {
-                throw BridgeError(.dataError, "only plain-HTTP origins need an exception")
-            }
-            do {
-                try env.grants.addInsecureException(origin)
-            } catch {
-                throw BridgeError(.unknownError, "could not save the exception")
-            }
-            return [:]
-        case let .uiRemoveException(origin):
-            do {
-                try await removeInsecureException(origin)
-            } catch {
-                log.error("exception removal could not be saved: \(String(describing: error), privacy: .public)")
-            }
-            return [:]
         case let .chooserOpen(origin):
             guard let choice = choices.first(where: { $0.key.origin == origin && $0.value.result == nil })?.value else {
                 throw BridgeError(.notFoundError, "no port request is waiting for this site")
@@ -452,6 +420,9 @@ public actor BridgeService {
             let view = choice.session.open(devices: env.devices.devices, now: clock.now)
             return [
                 "session": view.token.raw, "origin": origin, "devices": Self.entries(view.entries),
+                // From the pending request's origin, which the background took from browser-asserted sender
+                // metadata. Granting under this warning is the user's consent for a plain-HTTP site (ADR 0015).
+                "insecure": !Origin.isPotentiallyTrustworthy(origin),
                 "guardMs": Self.milliseconds(limits.chooserInputGuard), "ttlMs": Self.milliseconds(limits.chooserViewTTL),
             ]
         case let .chooserPoll(token):
@@ -494,7 +465,7 @@ public actor BridgeService {
         }
         let pending = Set(choices.filter { $0.value.result == nil }.map(\.key.origin)).sorted()
         return [
-            "grants": grants, "insecureOrigins": env.grants.insecureExceptions.map(\.origin), "pending": pending,
+            "grants": grants, "pending": pending,
             // The extension caps strings it accepts; problem texts quote OS errors of unbounded length.
             "problems": (env.problems + [env.grants.loadProblem, env.grants.saveProblem].compactMap { $0 }).map { $0.truncatedUTF16(500) },
         ]
@@ -567,15 +538,11 @@ public actor BridgeService {
     private func finishChoice(_ key: ChoiceKey, _ outcome: ChooserOutcome) {
         guard let choice = choices[key], choice.result == nil else { return }
         switch outcome {
-        case .cancelled where !env.grants.isAllowed(origin: key.origin):
-            choice.result = .failure(BridgeError(.securityError, "Web Serial requires a secure context"))
         case .cancelled:
             // Spec wording (and Chrome's) for a dismissed chooser.
             choice.result = .failure(BridgeError(.notFoundError, "No port selected by the user."))
         case let .selected(device, lifetime):
-            if !env.grants.isAllowed(origin: key.origin) {
-                choice.result = .failure(BridgeError(.securityError, "Web Serial requires a secure context"))
-            } else if !device.matches(choice.filters) {
+            if !device.matches(choice.filters) {
                 choice.result = .failure(BridgeError(.notFoundError, "No port selected by the user."))
             } else {
                 do {
@@ -650,7 +617,7 @@ public actor BridgeService {
         case let .success(opened): port = opened
         }
         // Permission may have been withdrawn while the device was opening.
-        guard env.grants.grant(id, origin: origin) != nil, env.grants.isAllowed(origin: origin) else {
+        guard env.grants.grant(id, origin: origin) != nil else {
             await port.close()
             throw Self.revoked
         }

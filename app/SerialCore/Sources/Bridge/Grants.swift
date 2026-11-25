@@ -31,38 +31,31 @@ public struct Grant: Sendable, Hashable, Codable, Identifiable {
     }
 }
 
-/// A plain-HTTP origin the user explicitly allowed to use Web Serial (ADR 0002).
-public struct InsecureException: Sendable, Hashable, Codable, Identifiable {
-    public let origin: String
-    public let created: Date
-    public var id: String { origin }
-}
-
 public struct GrantStoreError: Error, Sendable, CustomStringConvertible {
     public let description: String
     init(_ description: String) { self.description = description }
 }
 
-/// Grants and insecure-origin exceptions. Persistent entries live in one JSON file (mode 0600, written
+/// Grants. Persistent ones live in one JSON file (mode 0600, written
 /// atomically); session grants stay in memory. Thread-safe; observers are told after every change.
 ///
 /// Mutations that remove permission apply in memory first and stay applied even if saving fails (fail
 /// closed); the save error is thrown and kept in `saveProblem` for the UI. Mutations that add permission
 /// are rolled back if they cannot be saved.
 public final class GrantStore: @unchecked Sendable {
+    /// Version 1 also held `insecureOrigins`, the exceptions ADR 0015 removed. Decoding skips that key, and a
+    /// version 1 file is rewritten as version 2 on load, which deletes them.
     private struct FileFormat: Codable, Equatable {
         var version: Int
         var grants: [Grant]
-        var insecureOrigins: [InsecureException]
     }
 
-    private static let formatVersion = 1
+    private static let formatVersion = 2
 
     private let file: URL?
     private let lock = NSLock()
     // Guarded by `lock`.
     private var grantsByID: [PortID: Grant] = [:]
-    private var exceptions: [String: InsecureException] = [:]
     private var observers: [UUID: @Sendable () -> Void] = [:]
     private var _loadProblem: String?
     private var _saveProblem: String?
@@ -72,6 +65,7 @@ public final class GrantStore: @unchecked Sendable {
     public init(file: URL?) {
         self.file = file
         guard let file else { return }
+        var outdated = false
         do {
             guard let data = try Self.readOwnerOnly(file) else { return }
             let decoder = JSONDecoder()
@@ -79,13 +73,20 @@ public final class GrantStore: @unchecked Sendable {
             let decoded = try decoder.decode(FileFormat.self, from: data)
             try Self.validate(decoded)
             for grant in decoded.grants { grantsByID[grant.id] = grant }
-            for exception in decoded.insecureOrigins { exceptions[exception.origin] = exception }
+            outdated = decoded.version < Self.formatVersion
         } catch {
             let aside = file.appendingPathExtension("invalid-\(Int(Date().timeIntervalSince1970))")
             let moved = (try? FileManager.default.moveItem(at: file, to: aside)) != nil
             _loadProblem = "Saved permissions could not be read (\(error)); starting with none."
                 + (moved ? " The unreadable file was kept as \(aside.lastPathComponent)." : "")
             log.error("grant store load failed: \(String(describing: error), privacy: .public)")
+        }
+        guard outdated else { return }
+        do {
+            try save()
+        } catch {
+            // The grants loaded; only the old file's inert leftovers stay until the next successful save.
+            log.error("grant store migration save failed: \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -118,15 +119,6 @@ public final class GrantStore: @unchecked Sendable {
     /// The grant behind a port handle, only if it belongs to `origin`.
     public func grant(_ id: PortID, origin: String) -> Grant? {
         lock.withLock { grantsByID[id].flatMap { $0.origin == origin ? $0 : nil } }
-    }
-
-    public var insecureExceptions: [InsecureException] {
-        lock.withLock { exceptions.values.sorted { $0.origin < $1.origin } }
-    }
-
-    /// Secure contexts always; plain-HTTP origins only with an explicit exception (ADR 0002).
-    public func isAllowed(origin: String) -> Bool {
-        Origin.isPotentiallyTrustworthy(origin) || lock.withLock { exceptions[origin] != nil }
     }
 
     // MARK: Changing
@@ -172,23 +164,6 @@ public final class GrantStore: @unchecked Sendable {
         }
     }
 
-    /// Adds a plain-HTTP exception. `origin` must be a serialized http origin that is not already
-    /// potentially trustworthy (those never need one).
-    public func addInsecureException(_ origin: String) throws {
-        guard Origin.isWellFormed(origin), origin.hasPrefix("http://"), !Origin.isPotentiallyTrustworthy(origin) else {
-            throw GrantStoreError("\(origin) is not a plain-HTTP origin")
-        }
-        try mutate(rollbackOnSaveFailure: true) {
-            if exceptions[origin] == nil { exceptions[origin] = InsecureException(origin: origin, created: Self.now()) }
-        }
-    }
-
-    public func removeInsecureException(_ origin: String) throws {
-        try mutate(rollbackOnSaveFailure: false) {
-            exceptions[origin] = nil
-        }
-    }
-
     // MARK: Observing
 
     /// Calls `handler` on an arbitrary thread after every change. Returns a token for `removeObserver`.
@@ -206,17 +181,17 @@ public final class GrantStore: @unchecked Sendable {
 
     private func mutate<T>(rollbackOnSaveFailure: Bool, _ change: () throws -> T) throws -> T {
         let (result, saveError, notify): (T, Error?, [@Sendable () -> Void]) = try lock.withLock {
-            let before = (grantsByID, exceptions)
+            let before = grantsByID
             let result = try change()
             var saveError: Error?
-            if file != nil, persistentSnapshot(grantsByID, exceptions) != persistentSnapshot(before.0, before.1) {
+            if file != nil, persistentSnapshot(grantsByID) != persistentSnapshot(before) {
                 do {
                     try save()
                     _saveProblem = nil
                 } catch {
                     saveError = error
                     if rollbackOnSaveFailure {
-                        (grantsByID, exceptions) = before
+                        grantsByID = before
                     } else {
                         _saveProblem = "Could not save permission changes (\(error)). Removed permissions may return after WebSerial restarts."
                     }
@@ -232,20 +207,19 @@ public final class GrantStore: @unchecked Sendable {
         return result
     }
 
-    private func persistentSnapshot(_ grants: [PortID: Grant], _ exceptions: [String: InsecureException]) -> FileFormat {
+    private func persistentSnapshot(_ grants: [PortID: Grant]) -> FileFormat {
         FileFormat(
             version: Self.formatVersion,
-            grants: grants.values.filter { $0.lifetime == .persistent }.sorted { $0.id.raw < $1.id.raw },
-            insecureOrigins: exceptions.values.sorted { $0.origin < $1.origin })
+            grants: grants.values.filter { $0.lifetime == .persistent }.sorted { $0.id.raw < $1.id.raw })
     }
 
-    /// Called with `lock` held.
+    /// Called with `lock` held, or from `init`.
     private func save() throws {
         guard let file else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
-        try Self.writeOwnerOnly(try encoder.encode(persistentSnapshot(grantsByID, exceptions)), to: file)
+        try Self.writeOwnerOnly(try encoder.encode(persistentSnapshot(grantsByID)), to: file)
     }
 
     /// Whole seconds, so timestamps survive the ISO 8601 round trip through the file unchanged.
@@ -254,16 +228,13 @@ public final class GrantStore: @unchecked Sendable {
     }
 
     private static func validate(_ f: FileFormat) throws {
-        guard f.version == formatVersion else { throw GrantStoreError("unsupported version \(f.version)") }
+        guard f.version == 1 || f.version == formatVersion else { throw GrantStoreError("unsupported version \(f.version)") }
         var seen = Set<PortID>()
         var pairs = Set<String>()
         for g in f.grants {
             guard Origin.isWellFormed(g.origin), g.lifetime == .persistent, seen.insert(g.id).inserted,
                   pairs.insert("\(g.origin) \(g.device)").inserted
             else { throw GrantStoreError("invalid grant entry") }
-        }
-        for e in f.insecureOrigins where !Origin.isWellFormed(e.origin) || !e.origin.hasPrefix("http://") {
-            throw GrantStoreError("invalid insecure-origin entry")
         }
     }
 

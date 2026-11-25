@@ -1,5 +1,4 @@
 import { BridgeError, type ChooserDevice, type GrantEntry, type UiBody, type UiResult, type UiType } from "../protocol";
-import { hostOf, insecureOriginFromInput, isInsecure } from "./origin";
 
 export type UiCall = <T extends UiType>(type: T, body: UiBody<T>) => Promise<UiResult<T>>;
 
@@ -8,6 +7,7 @@ export interface ChooserView {
   /** The requesting origin: the headline. */
   origin: string;
   host: string;
+  /** Plain HTTP (the app's tag): the chooser warns, and granting under the warning is the consent (ADR 0015). */
   insecure: boolean;
   devices: ChooserDevice[];
   /** Nothing is preselected; the user must pick a row. */
@@ -24,22 +24,14 @@ export interface Site {
   grants: GrantEntry[];
 }
 
-export interface ExceptionDraft {
-  input: string;
-  /** The origin `input` would allow, or null if it is not a plain-HTTP origin. */
-  origin: string | null;
-}
-
 export interface ManageView {
   kind: "manage";
   sites: Site[];
-  exceptions: string[];
   /** Origins with a requestPort waiting for this popup (other tabs). */
   pending: string[];
   problems: string[];
   /** A port in use whose revocation awaits confirmation. */
   confirmRevoke: string | null;
-  draft: ExceptionDraft | null;
   busy: boolean;
   error: string | null;
 }
@@ -57,6 +49,11 @@ export interface ControllerDeps {
   /** How often an open chooser refreshes its device list (hotplug) and keeps its session alive. */
   pollMs?: number;
   log?: (message: string) => void;
+}
+
+/** Host of an origin for headlines ("example.com wants to connect…"). */
+function hostOf(origin: string): string {
+  return new URL(origin).host;
 }
 
 function describe(err: unknown): string {
@@ -105,7 +102,7 @@ export class PopupController {
         await this.openChooser(target);
         return;
       }
-      this.showManage(state, null);
+      this.showManage(state);
     } catch (err) {
       this.set({ kind: "error", message: describe(err) });
     }
@@ -131,7 +128,7 @@ export class PopupController {
       kind: "chooser",
       origin: opened.origin,
       host: hostOf(opened.origin),
-      insecure: isInsecure(opened.origin),
+      insecure: opened.insecure,
       devices: opened.devices,
       selected: null,
       remember: false,
@@ -203,7 +200,7 @@ export class PopupController {
     } catch (err) {
       if (this.session !== session) return;
       if (err instanceof BridgeError && err.errorName === "InvalidStateError") {
-        // The request ended (granted elsewhere, page gone, exception removed) or the view expired.
+        // The request ended (granted elsewhere, page gone) or the view expired.
         await this.start(this.tabId);
         return;
       }
@@ -219,9 +216,8 @@ export class PopupController {
   // Management
 
   async refresh(): Promise<void> {
-    const draft = this.view.kind === "manage" ? this.view.draft : null;
     try {
-      this.showManage(await this.deps.call("ui.state", {}), draft);
+      this.showManage(await this.deps.call("ui.state", {}));
     } catch (err) {
       this.set({ kind: "error", message: describe(err) });
     }
@@ -244,52 +240,27 @@ export class PopupController {
     if (this.view.kind === "manage") this.set({ ...this.view, confirmRevoke: null });
   }
 
-  editException(input: string): void {
+  private async manageAction(action: () => Promise<unknown>): Promise<void> {
     if (this.view.kind !== "manage") return;
-    this.set({ ...this.view, draft: { input, origin: insecureOriginFromInput(input) }, error: null });
-  }
-
-  cancelException(): void {
-    if (this.view.kind === "manage") this.set({ ...this.view, draft: null });
-  }
-
-  async addException(): Promise<void> {
-    const v = this.view;
-    const origin = v.kind === "manage" ? v.draft?.origin : null;
-    if (v.kind !== "manage" || v.busy || origin === null || origin === undefined) return;
-    if (await this.manageAction(() => this.deps.call("ui.exception.add", { origin }))) {
-      if (this.view.kind === "manage") this.set({ ...this.view, draft: null });
-    }
-  }
-
-  async removeException(origin: string): Promise<void> {
-    await this.manageAction(() => this.deps.call("ui.exception.remove", { origin }));
-  }
-
-  private async manageAction(action: () => Promise<unknown>): Promise<boolean> {
-    if (this.view.kind !== "manage") return false;
     this.set({ ...this.view, busy: true, error: null, confirmRevoke: null });
     try {
       await action();
     } catch (err) {
       if (this.view.kind === "manage") this.set({ ...this.view, busy: false, error: describe(err) });
-      return false;
+      return;
     }
     await this.refresh();
-    return true;
   }
 
-  private showManage(state: UiResult<"ui.state">, draft: ExceptionDraft | null): void {
+  private showManage(state: UiResult<"ui.state">): void {
     const sites = new Map<string, GrantEntry[]>();
     for (const grant of state.grants) sites.set(grant.origin, [...(sites.get(grant.origin) ?? []), grant]);
     this.set({
       kind: "manage",
       sites: [...sites.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([origin, grants]) => ({ origin, grants })),
-      exceptions: [...state.insecureOrigins].sort(),
       pending: state.pending,
       problems: state.problems,
       confirmRevoke: null,
-      draft,
       busy: false,
       error: null,
     });

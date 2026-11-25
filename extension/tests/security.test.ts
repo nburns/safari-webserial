@@ -1,8 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { InsecureExceptions, EXCEPTIONS_TTL_MS } from "../src/background/exceptions";
 import { crossOriginFrameError, senderOrigin } from "../src/background/origin";
 import { activationGate } from "../src/content/activation";
-import { PROTOCOL_VERSION, SchemaError, parseCallRequest, parseNativeRequest, parseNativeResult } from "../src/protocol";
+import { PROTOCOL_VERSION, SchemaError, parseCallRequest, parseNativeRequest, parseNativeResult, parseUiRequest } from "../src/protocol";
 
 const port = "0123456789abcdef0123456789abcdef";
 const request = "fedcba9876543210fedcba9876543210";
@@ -33,48 +32,30 @@ describe("origins come from the browser, frames are restricted", () => {
   });
 });
 
-describe("insecure-origin exceptions", () => {
-  function setup(list: string[]) {
-    let now = 0;
-    let fetches = 0;
-    let fail = false;
-    const ex = new InsecureExceptions(
-      () => {
-        fetches++;
-        return fail ? Promise.reject(new Error("app unreachable")) : Promise.resolve({ insecureOrigins: list });
-      },
-      () => now,
-    );
-    return {
-      ex,
-      advance: (ms: number) => (now += ms),
-      fetches: () => fetches,
-      failNext: () => (fail = true),
-    };
-  }
-
-  test("secure origins never ask the app", async () => {
-    const s = setup([]);
-    expect(await s.ex.allows("https://a.example")).toBe(true);
-    expect(await s.ex.allows("http://localhost:8000")).toBe(true);
-    expect(s.fetches()).toBe(0);
+describe("plain-HTTP origins (ADR 0015)", () => {
+  test("pass like any other origin; the frame rules still apply", () => {
+    const top = { id: "ext", url: "http://ha.lan:8123/x", frameId: 0, tab: { url: "http://ha.lan:8123/x" } };
+    expect(senderOrigin(top, "ext")).toBe("http://ha.lan:8123");
+    expect(crossOriginFrameError(top, "http://ha.lan:8123")).toBeNull();
+    const foreign = { id: "ext", url: "http://evil.lan/", frameId: 4, tab: { url: "http://ha.lan:8123/" } };
+    expect(crossOriginFrameError(foreign, senderOrigin(foreign, "ext"))?.errorName).toBe("SecurityError");
   });
 
-  test("plain HTTP needs the exact origin in the app's list, refreshed after the TTL", async () => {
-    const s = setup(["http://ha.lan:8123"]);
-    expect(await s.ex.allows("http://ha.lan:8123")).toBe(true);
-    expect(await s.ex.allows("http://ha.lan:8124")).toBe(false);
-    expect(await s.ex.allows("http://other.lan")).toBe(false);
-    expect(s.fetches()).toBe(1);
-    s.advance(EXCEPTIONS_TTL_MS + 1);
-    await s.ex.allows("http://other.lan");
-    expect(s.fetches()).toBe(2);
+  test("opaque and non-http(s) senders are still refused", () => {
+    for (const url of ["data:text/html,x", "file:///tmp/x.html", "about:blank", "ftp://x.example/"]) {
+      expect(() => senderOrigin({ id: "ext", url, frameId: 0 }, "ext"), url).toThrow();
+    }
   });
 
-  test("an unreachable app is an error, not a silent no", async () => {
-    const s = setup([]);
-    s.failNext();
-    await expect(s.ex.allows("http://ha.lan")).rejects.toThrow("app unreachable");
+  test("the exception mechanism is gone from every leg", () => {
+    const native = (type: string, body: unknown, origin?: string) =>
+      parseNativeRequest({ v: PROTOCOL_VERSION, id: 1, type, ...(origin === undefined ? {} : { origin }), body });
+    for (const [type, body] of [["config", {}], ["ui.exception.add", { origin: "http://ha.lan" }], ["ui.exception.remove", { origin: "http://ha.lan" }]] as const) {
+      expect(() => native(type, body), type).toThrow(SchemaError);
+      expect(() => native(type, body, "http://ha.lan"), type).toThrow(SchemaError);
+      expect(() => parseCallRequest({ cid: 1, type, body }), type).toThrow(SchemaError);
+      expect(() => parseUiRequest({ cid: 1, type, body }), type).toThrow(SchemaError);
+    }
   });
 });
 
@@ -136,11 +117,5 @@ describe("v2 schemas", () => {
     expect(() => native("port.setSignals", { port, dataTerminalReady: false })).not.toThrow();
     expect(() => native("port.setSignals", { port, dataTerminalReady: 0 })).toThrow(SchemaError);
     expect(() => native("port.setSignals", { port, dataTerminalReady: undefined })).toThrow(SchemaError);
-  });
-
-  test("config is the background's own: no origin, not callable by pages", () => {
-    expect(() => native("config", {}, null)).not.toThrow();
-    expect(() => native("config", {})).toThrow(SchemaError);
-    expect(() => parseCallRequest({ cid: 1, type: "config", body: {} })).toThrow(SchemaError);
   });
 });

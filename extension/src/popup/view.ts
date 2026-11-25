@@ -89,8 +89,14 @@ function chooser(v: ChooserView, c: PopupController): HTMLElement {
       {},
       h("h1", { id: "chooser-title" }, `“${v.host}” wants to connect to a serial port`),
       h("p", { class: "origin" }, v.origin),
-      v.insecure && h("p", { class: "warning", role: "note" }, "This site does not use a secure connection."),
     ),
+    v.insecure &&
+      h(
+        "div",
+        { class: "banner", role: "note" },
+        h("span", { class: "banner-icon", "aria-hidden": "true" }, "\u26A0\uFE0E"),
+        h("p", {}, `${v.host} isn’t secure. Anyone who can tamper with its network traffic could use the device you choose.`),
+      ),
     v.devices.length === 0 ? h("p", { class: "empty" }, "No compatible devices. Connect a serial device to continue.") : deviceList(v, c),
     h(
       "label",
@@ -138,41 +144,8 @@ function manage(v: ManageView, c: PopupController): HTMLElement {
     );
   };
 
-  const draft = v.draft;
-  const exceptionForm =
-    draft === null
-      ? h("button", { type: "button", "data-focus": "add-exception", disabled: v.busy, onclick: () => c.editException("") }, "Allow an Insecure Site…")
-      : h(
-          "form",
-          { class: "draft", onsubmit: (e) => (e.preventDefault(), void c.addException()) },
-          h(
-            "p",
-            { class: "warning" },
-            "This site does not use HTTPS. Anyone who can tamper with its traffic on your network could use the serial devices you connect to it. Only add sites you trust, on networks you trust.",
-          ),
-          h("input", {
-            type: "text",
-            "data-focus": "exception-input",
-            placeholder: "homeassistant.local:8123",
-            "aria-label": "Site address",
-            autocomplete: "off",
-            spellcheck: "false",
-            value: draft.input,
-            oninput: (e) => c.editException((e.target as HTMLInputElement).value),
-          }),
-          h(
-            "p",
-            { class: "detail" },
-            draft.origin !== null ? `Allows ${draft.origin}` : draft.input.trim() !== "" ? "Enter a plain-HTTP address. HTTPS and localhost sites don’t need an exception." : "",
-          ),
-          h(
-            "footer",
-            {},
-            h("button", { type: "button", "data-focus": "exception-cancel", onclick: () => c.cancelException() }, "Cancel"),
-            h("button", { type: "submit", class: "primary", "data-focus": "exception-allow", disabled: draft.origin === null || v.busy }, "Allow"),
-          ),
-        );
-
+  // With nothing waiting, Site Access is the popup's only group and needs no heading.
+  const titled = v.pending.length > 0;
   return h(
     "section",
     { class: "manage" },
@@ -193,31 +166,11 @@ function manage(v: ManageView, c: PopupController): HTMLElement {
       ),
     h(
       "div",
-      { class: "group" },
-      h("h2", {}, "Site Access"),
+      { class: "group", role: "group", "aria-label": "Site Access" },
+      titled && h("h2", {}, "Site Access"),
       v.sites.length === 0
         ? h("p", { class: "empty" }, "No site has access to a serial device.")
         : h("div", {}, ...v.sites.map((site) => h("div", { class: "site" }, h("h3", { class: "origin" }, site.origin), h("ul", {}, ...site.grants.map(grantRow))))),
-    ),
-    h(
-      "div",
-      { class: "group" },
-      h("h2", {}, "Insecure Sites"),
-      h("p", { class: "detail" }, "Web Serial works only on secure (HTTPS) sites unless you allow a plain-HTTP site here, such as Home Assistant on your local network."),
-      v.exceptions.length > 0 &&
-        h(
-          "ul",
-          {},
-          ...v.exceptions.map((origin) =>
-            h(
-              "li",
-              { class: "row" },
-              h("span", { class: "origin" }, origin),
-              h("button", { type: "button", "data-focus": `remove-${origin}`, disabled: v.busy, onclick: () => void c.removeException(origin) }, "Remove"),
-            ),
-          ),
-        ),
-      exceptionForm,
     ),
   );
 }
@@ -240,7 +193,6 @@ export function render(root: HTMLElement, view: View, c: PopupController): void 
     const target = root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(want)}"]`);
     const control = target?.querySelector<HTMLElement>("input") ?? target;
     control?.focus();
-    if (control instanceof HTMLInputElement && control.type === "text") control.setSelectionRange(control.value.length, control.value.length);
   }
 }
 

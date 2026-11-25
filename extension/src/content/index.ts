@@ -173,46 +173,6 @@ function start(): void {
   window.postMessage(handshake, location.origin, [channel.port2]);
 }
 
-/** True unless this is a cross-origin frame (which the background refuses anyway; ADR 0009). */
-function sameOriginAsTop(): boolean {
-  try {
-    return window.top === window || window.top?.origin === self.origin;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Asks the background whether the user excepted this plain-HTTP origin in the app (ADR 0002). The background
- * decides from browser-asserted sender metadata, not from anything this page could influence.
- */
-function insecureOriginAllowed(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const port = browser.runtime.connect({ name: CONTENT_PORT_NAME });
-    const done = (allowed: boolean): void => {
-      port.disconnect();
-      resolve(allowed);
-    };
-    port.onMessage.addListener((message) => {
-      try {
-        done(parseCallReply(message).type === "result");
-      } catch {
-        done(false);
-      }
-    });
-    port.onDisconnect.addListener(() => resolve(false));
-    port.postMessage({ cid: 1, type: "info", body: {} } satisfies CallRequest);
-  });
-}
-
-// Opaque origins (sandboxed frames, data:) never get the bridge. Secure contexts get it synchronously at
-// document_start; plain-HTTP pages only after the background confirms an explicit exception (ADR 0002).
-if (self.origin !== "null") {
-  if (window.isSecureContext) {
-    start();
-  } else if (sameOriginAsTop()) {
-    void insecureOriginAllowed().then((allowed) => {
-      if (allowed) start();
-    });
-  }
-}
+// Opaque origins (sandboxed frames, data:) never get the bridge. Every other page gets it synchronously at
+// document_start, plain HTTP included: a grant is the only consent, and the chooser warns (ADR 0015).
+if (self.origin !== "null") start();

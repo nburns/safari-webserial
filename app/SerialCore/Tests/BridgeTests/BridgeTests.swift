@@ -232,13 +232,14 @@ func bytes(_ body: [String: Any]?) -> [UInt8] {
 }
 
 @Suite struct Hardening {
-    @Test func insecureOriginsAreRejectedNatively() async {
+    /// Plain-HTTP origins are served like any other (ADR 0015); only malformed ones are refused.
+    @Test func plainHTTPOriginsAreServedNatively() async {
         let service = BridgeService()
-        for o in ["http://example.com", "http://192.168.1.10:8123", "http://127.0.0.1.evil.com"] {
-            #expect(await call(service, request("echo", origin: o, ["data": ""])).errorName == "SecurityError", "\(o)")
-        }
-        for o in ["https://example.com", "http://localhost:8080", "http://app.localhost", "http://127.0.0.1:3000", "http://[::1]:80"] {
+        for o in ["http://example.com", "http://192.168.1.10:8123", "https://example.com", "http://localhost:8080"] {
             #expect(await call(service, request("echo", origin: o, ["data": ""])).errorName == nil, "\(o)")
+        }
+        for o in ["null", "file://", "ftp://example.com", "http://example.com/path"] {
+            #expect(await call(service, request("echo", origin: o, ["data": ""])).errorName == "DataError", "\(o)")
         }
     }
 

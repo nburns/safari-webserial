@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChooserTracker, isPopupSender, serveUiPort } from "../src/background/ui";
 import { PopupController, type View } from "../src/popup/model";
-import { insecureOriginFromInput } from "../src/popup/origin";
 import { UiClient } from "../src/popup/client";
 import {
   BridgeError,
@@ -87,14 +86,8 @@ function relay() {
     },
   };
   const tracker = new ChooserTracker(() => undefined);
-  let invalidated = 0;
-  serveUiPort(port as unknown as browser.runtime.Port, {
-    link: link as never,
-    tracker,
-    exceptionsChanged: () => invalidated++,
-    log: () => undefined,
-  });
-  return { port, calls, answers, tracker, invalidated: () => invalidated };
+  serveUiPort(port as unknown as browser.runtime.Port, { link: link as never, tracker, log: () => undefined });
+  return { port, calls, answers, tracker };
 }
 
 describe("serveUiPort", () => {
@@ -129,12 +122,6 @@ describe("serveUiPort", () => {
     expect(r.calls.map((c) => c.type)).toEqual(["ui.chooser.open", "ui.chooser.select"]);
   });
 
-  test("exception changes drop the background's cached list", async () => {
-    const r = relay();
-    r.port.reply({ cid: 1, type: "ui.exception.add", body: { origin: "http://ha.lan" } });
-    await vi.waitFor(() => expect(r.invalidated()).toBe(1));
-  });
-
   test("errors keep their name; malformed calls drop the port", async () => {
     const r = relay();
     r.answers.set("ui.revoke", new BridgeError("InvalidStateError", "nope"));
@@ -144,20 +131,6 @@ describe("serveUiPort", () => {
     r.port.reply({ cid: 2, type: "serial.getPorts", body: {} });
     expect(r.port.disconnected).toBe(true);
     expect(r.calls).toHaveLength(1);
-  });
-});
-
-describe("insecure-site input", () => {
-  test("normalizes to an exact plain-HTTP origin", () => {
-    expect(insecureOriginFromInput(" HomeAssistant.local:8123/lovelace ")).toBe("http://homeassistant.local:8123");
-    expect(insecureOriginFromInput("http://ha.lan:80")).toBe("http://ha.lan");
-    expect(insecureOriginFromInput("192.168.1.5:8123")).toBe("http://192.168.1.5:8123");
-  });
-
-  test("refuses what needs no exception or is not an origin", () => {
-    for (const input of ["", "https://ha.lan", "localhost:8000", "127.0.0.1", "http://user:pw@ha.lan", "ftp://x", "http://"]) {
-      expect(insecureOriginFromInput(input)).toBeNull();
-    }
   });
 });
 
@@ -182,10 +155,11 @@ function controller(handlers: Partial<Record<UiType, Handler>>) {
   return { c, calls, views, closed: () => closed };
 }
 
-const state = (over: Record<string, unknown> = {}) => ({ grants: [], insecureOrigins: [], pending: [], problems: [], ...over });
-const opened = (origin = "https://a.example", guardMs = 500) => ({
+const state = (over: Record<string, unknown> = {}) => ({ grants: [], pending: [], problems: [], ...over });
+const opened = (origin = "https://a.example", guardMs = 500, insecure = false) => ({
   session,
   origin,
+  insecure,
   devices: [{ device, name: "CP2102", detail: "Silicon Labs · 10C4:EA60 · cu.usbserial-0001" }],
   guardMs,
   ttlMs: 10_000,
@@ -199,7 +173,7 @@ describe("PopupController chooser", () => {
     const t = controller({
       "ui.context": () => ({ pendingOrigin: "http://ha.lan:8123" }),
       "ui.state": () => state({ pending: ["https://b.example", "http://ha.lan:8123"] }),
-      "ui.chooser.open": () => opened("http://ha.lan:8123"),
+      "ui.chooser.open": () => opened("http://ha.lan:8123", 500, true),
       "ui.chooser.poll": () => ({ devices: opened().devices }),
       "ui.chooser.select": () => ({}),
     });
@@ -217,6 +191,34 @@ describe("PopupController chooser", () => {
     await t.c.connect();
     expect(t.calls.at(-1)).toEqual({ type: "ui.chooser.select", body: { session, device, remember: true } });
     expect(t.closed()).toBe(1);
+  });
+
+  test("the warning follows the app's insecure tag, and granting under it is allowed", async () => {
+    const t = controller({
+      "ui.context": () => ({ pendingOrigin: "http://192.168.2.136:8765" }),
+      "ui.state": () => state({ pending: ["http://192.168.2.136:8765"] }),
+      "ui.chooser.open": () => opened("http://192.168.2.136:8765", 0, true),
+      "ui.chooser.select": () => ({}),
+    });
+    await t.c.start(1);
+    expect(t.c.current).toMatchObject({ kind: "chooser", host: "192.168.2.136:8765", insecure: true, remember: false });
+    t.c.choose(device);
+    t.c.setRemember(true);
+    expect(t.c.canConnect()).toBe(true);
+    await t.c.connect();
+    expect(t.calls.at(-1)).toEqual({ type: "ui.chooser.select", body: { session, device, remember: true } });
+  });
+
+  test("secure origins get no warning", async () => {
+    for (const origin of ["https://a.example", "http://localhost:8080", "http://127.0.0.1:3000"]) {
+      const t = controller({
+        "ui.context": () => ({ pendingOrigin: origin }),
+        "ui.state": () => state({ pending: [origin] }),
+        "ui.chooser.open": () => opened(origin, 0, false),
+      });
+      await t.c.start(1);
+      expect(t.c.current, origin).toMatchObject({ kind: "chooser", origin, insecure: false });
+    }
   });
 
   test("a device the app never offered cannot be chosen", async () => {
@@ -324,32 +326,6 @@ describe("PopupController management", () => {
     await t.c.revoke(port);
     expect(t.calls.filter((c) => c.type === "ui.revoke")).toHaveLength(1);
   });
-
-  test("an exception is added only for a valid plain-HTTP origin, then removable", async () => {
-    let exceptions: string[] = [];
-    const t = controller({
-      "ui.context": () => ({ pendingOrigin: null }),
-      "ui.state": () => state({ insecureOrigins: exceptions }),
-      "ui.exception.add": (body: { origin: string }) => {
-        exceptions = [body.origin];
-        return {};
-      },
-      "ui.exception.remove": () => {
-        exceptions = [];
-        return {};
-      },
-    });
-    await t.c.start();
-    t.c.editException("https://secure.example");
-    await t.c.addException();
-    expect(t.calls.map((c) => c.type)).not.toContain("ui.exception.add");
-    t.c.editException("ha.lan:8123");
-    await t.c.addException();
-    expect(t.calls.at(-2)).toEqual({ type: "ui.exception.add", body: { origin: "http://ha.lan:8123" } });
-    expect(t.c.current).toMatchObject({ kind: "manage", exceptions: ["http://ha.lan:8123"], draft: null });
-    await t.c.removeException("http://ha.lan:8123");
-    expect(t.c.current).toMatchObject({ kind: "manage", exceptions: [] });
-  });
 });
 
 describe("UiClient", () => {
@@ -373,5 +349,18 @@ describe("UiClient", () => {
     expect(ports).toHaveLength(2);
     (ports[1] as FakePort).reply({ cid: 3, type: "result", body: state() });
     await expect(third).resolves.toEqual(state());
+  });
+
+  test("a chooser reply without the app's insecure tag is refused", async () => {
+    const p = new FakePort();
+    const client = new UiClient(() => p as unknown as browser.runtime.Port);
+    const missing: Record<string, unknown> = { ...opened() };
+    delete missing["insecure"];
+    const call = client.call("ui.chooser.open", { origin: "https://a.example" });
+    p.reply({ cid: 1, type: "result", body: missing });
+    await expect(call).rejects.toMatchObject({ name: "DataError" });
+    const ok = client.call("ui.chooser.open", { origin: "http://ha.lan" });
+    p.reply({ cid: 2, type: "result", body: opened("http://ha.lan", 500, true) });
+    await expect(ok).resolves.toMatchObject({ insecure: true });
   });
 });

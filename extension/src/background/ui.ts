@@ -66,8 +66,6 @@ export class ChooserTracker {
 export interface UiPortDeps {
   link: Pick<NativeLink, "request">;
   tracker: ChooserTracker;
-  /** Called after an insecure-origin exception changed, so cached copies are dropped at once. */
-  exceptionsChanged: () => void;
   log?: (message: string) => void;
 }
 
@@ -99,7 +97,6 @@ export function serveUiPort(port: browser.runtime.Port, deps: UiPortDeps): void 
     const result = await deps.link.request(type, req.body as NativeBody<typeof type>, null);
     if (req.type === "ui.chooser.open") sessions.add((result as { session: string }).session);
     if (req.type === "ui.chooser.select" || req.type === "ui.chooser.cancel") sessions.delete(req.body.session);
-    if (req.type === "ui.exception.add" || req.type === "ui.exception.remove") deps.exceptionsChanged();
     return result;
   };
 

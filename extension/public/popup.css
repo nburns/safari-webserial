@@ -44,6 +44,18 @@ ul { list-style: none; margin: 0; padding: 0; }
 
 /* Chooser */
 .chooser header { margin-bottom: 12px; }
+.banner {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  font-size: 11px;
+}
+.banner p { margin: 0; }
+.banner-icon { color: var(--warn); }
 .devices {
   margin: 0;
   border: 1px solid var(--separator);
@@ -84,6 +96,4 @@ button.destructive { color: var(--danger); }
 .row-text { display: flex; flex-direction: column; min-width: 0; }
 .confirm { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin: 4px 0 6px; }
 .confirm span { flex: 1; text-align: right; font-size: 11px; color: var(--secondary); }
-.group > button { margin-top: 8px; }
-.draft input[type="text"] { width: 100%; margin-top: 8px; font: -apple-system-body; font-size: 13px; }
-.draft footer { margin-top: 12px; }
+.site:first-child h3 { margin-top: 0; }
