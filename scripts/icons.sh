@@ -17,7 +17,8 @@ render() {
   [ -s "$out" ] || { echo "error: rsvg-convert produced no output for $out" >&2; exit 1; }
 }
 
-for s in 16 32 48 64; do
+render assets/icons/toolbar-16.svg extension/public/toolbar-16.png 16
+for s in 32 48 64; do
   render assets/icons/toolbar.svg "extension/public/toolbar-$s.png" "$s"
 done
 for s in 48 96 128 256 512; do

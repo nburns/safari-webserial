@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 16 px toolbar variant, drawn on the 16 grid: a scaled-down toolbar.svg turns to mush
+     (nine dots cannot resolve), so the pins are single pixels and the outline sits on
+     half-pixel boundaries for a crisp 1 px stroke. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path d="M2.5 4.5H13.5L11.5 11.5H4.5Z" fill="none" stroke="#000000" stroke-width="1" stroke-linejoin="round"/>
+  <g fill="#000000">
+    <rect x="4" y="6" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/><rect x="8" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="6" width="1" height="1"/>
+    <rect x="5" y="9" width="1" height="1"/><rect x="7" y="9" width="1" height="1"/><rect x="9" y="9" width="1" height="1"/><rect x="11" y="9" width="1" height="1"/>
+  </g>
+</svg>
