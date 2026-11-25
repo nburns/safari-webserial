@@ -12,11 +12,13 @@
     </filter>
   </defs>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
-  <g transform="translate(203 222.3125) scale(9.65625)">
-    <path d="M6 17H58L50 43H14Z" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linejoin="round"/>
-    <g fill="#ffffff">
-      <circle cx="14" cy="25" r="2.6"/><circle cx="23" cy="25" r="2.6"/><circle cx="32" cy="25" r="2.6"/><circle cx="41" cy="25" r="2.6"/><circle cx="50" cy="25" r="2.6"/>
-      <circle cx="18.5" cy="35" r="2.6"/><circle cx="27.5" cy="35" r="2.6"/><circle cx="36.5" cy="35" r="2.6"/><circle cx="45.5" cy="35" r="2.6"/>
+  <g transform="translate(512 512) scale(10.3) translate(-32 -32) rotate(-38 32 32) translate(32 32) scale(0.94) translate(-32 -32)">
+    <g stroke="#ffffff" stroke-width="5" fill="none" stroke-linecap="round">
+      <path d="M5 40C17 40 17 24 29 24H42"/>
+      <path d="M5 24C17 24 17 40 29 40H42"/>
     </g>
+    <rect x="38" y="16" width="16" height="32" rx="4" fill="#ffffff"/>
+    <rect x="53" y="23" width="9" height="5" rx="2.5" fill="#ffffff"/>
+    <rect x="53" y="36" width="9" height="5" rx="2.5" fill="#ffffff"/>
   </g>
 </svg>

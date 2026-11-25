@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 16 px toolbar variant, drawn on the 16 grid: a scaled-down toolbar.svg turns to mush
-     (nine dots cannot resolve), so the pins are single pixels and the outline sits on
-     half-pixel boundaries for a crisp 1 px stroke. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <path d="M2.5 4.5H13.5L11.5 11.5H4.5Z" fill="none" stroke="#000000" stroke-width="1" stroke-linejoin="round"/>
-  <g fill="#000000">
-    <rect x="4" y="6" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/><rect x="8" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="6" width="1" height="1"/>
-    <rect x="5" y="9" width="1" height="1"/><rect x="7" y="9" width="1" height="1"/><rect x="9" y="9" width="1" height="1"/><rect x="11" y="9" width="1" height="1"/>
+<!-- 16 px toolbar variant: same drawing as toolbar.svg with a bolder wire stroke,
+     which keeps the twisted pair visible at 1x. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <g transform="rotate(-38 32 32) translate(32 32) scale(0.94) translate(-32 -32)">
+    <g stroke="#000000" stroke-width="6.5" fill="none" stroke-linecap="round">
+      <path d="M5 40C17 40 17 24 29 24H42"/>
+      <path d="M5 24C17 24 17 40 29 40H42"/>
+    </g>
+    <rect x="38" y="16" width="16" height="32" rx="4" fill="#000000"/>
+    <rect x="53" y="23" width="9" height="5" rx="2.5" fill="#000000"/>
+    <rect x="53" y="36" width="9" height="5" rx="2.5" fill="#000000"/>
   </g>
 </svg>
