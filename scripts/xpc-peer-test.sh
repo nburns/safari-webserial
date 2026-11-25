@@ -3,17 +3,13 @@
 # client binary, signs it as the appex (positive control), as another identifier of the same team, and
 # ad-hoc while claiming the appex identifier, and expects exactly the first to get a reply.
 #
-# Needs the app installed and its launch agent registered (make install, launch once), and a Developer ID
-# identity for TEAM_ID in the keychain. TEAM_ID defaults to DEVELOPMENT_TEAM in app/Config/Local.xcconfig.
+# Needs the app installed and its launch agent registered (make install, launch once); signing as in
+# scripts/lib/appex-client.sh.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd -- "$here/.." && pwd)"
-team="${TEAM_ID:-$(awk -F' *= *' '$1 == "DEVELOPMENT_TEAM" { print $2 }' "$root/app/Config/Local.xcconfig")}"
-[ -n "$team" ] || { echo "error: set TEAM_ID or DEVELOPMENT_TEAM in app/Config/Local.xcconfig" >&2; exit 64; }
-identity="${SIGN_IDENTITY:-Developer ID Application}"
-service="$team.io.burns.webserial.xpc"
-appex_id="io.burns.WebSerialExtension"
+# shellcheck source=scripts/lib/appex-client.sh
+. "$here/lib/appex-client.sh"
 
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
@@ -26,15 +22,7 @@ cat > "$work/sandboxed.entitlements" <<PLIST
   <key>com.apple.security.application-groups</key><array><string>$team.io.burns.webserial</string></array>
 </dict></plist>
 PLIST
-# Sandboxed command-line tools trap at launch without an embedded Info.plist bundle identifier.
-cat > "$work/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>$appex_id</string></dict></plist>
-PLIST
-
-swiftc -O -swift-version 6 -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
-  -o "$work/client" -- "$here/xpc-peer-client/main.swift" "$root/app/Shared/BridgeXPC.swift"
+build_client "$work/client" "$here/xpc-peer-client/main.swift"
 
 sign() { # <name> <codesign args...>
   local name="$1"
