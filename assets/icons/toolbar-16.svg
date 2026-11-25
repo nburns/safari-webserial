@@ -1,14 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 16 px toolbar variant: same drawing as toolbar.svg with a bolder wire stroke,
-     which keeps the twisted pair visible at 1x. -->
+<!-- 16 px toolbar variant: same drawing as toolbar.svg with a slightly bolder wire stroke;
+     heavier strokes close the braid's voids into a solid bar at 1x. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <g transform="rotate(-38 32 32) translate(32 32) scale(0.94) translate(-32 -32)">
-    <g stroke="#000000" stroke-width="6.5" fill="none" stroke-linecap="round">
-      <path d="M5 40C17 40 17 24 29 24H42"/>
-      <path d="M5 24C17 24 17 40 29 40H42"/>
+  <g transform="rotate(-42 32 32) translate(32 32) scale(0.78) translate(-41 -32)">
+    <g stroke="#000000" stroke-width="5.5" fill="none" stroke-linecap="round">
+      <path d="M0 26.5C6 26.5 6 37.5 12 37.5C18 37.5 18 26.5 24 26.5C30 26.5 30 37.5 36 37.5C42 37.5 42 26.5 48 26.5C54 26.5 54 37.5 60 37.5H62"/>
+      <path d="M0 37.5C6 37.5 6 26.5 12 26.5C18 26.5 18 37.5 24 37.5C30 37.5 30 26.5 36 26.5C42 26.5 42 37.5 48 37.5C54 37.5 54 26.5 60 26.5H62"/>
     </g>
-    <rect x="38" y="16" width="16" height="32" rx="4" fill="#000000"/>
-    <rect x="53" y="23" width="9" height="5" rx="2.5" fill="#000000"/>
-    <rect x="53" y="36" width="9" height="5" rx="2.5" fill="#000000"/>
+    <rect x="60" y="20.5" width="20" height="23" rx="5.5" fill="#000000"/>
   </g>
 </svg>
