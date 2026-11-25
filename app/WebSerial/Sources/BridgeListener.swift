@@ -28,6 +28,15 @@ final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
     private let listener: NSXPCListener
     private let service: BridgeService
     private let requirement: String
+    private let lock = NSLock()
+    // Guarded by `lock`.
+    private var clients = 0
+    private var closed = false
+    /// Called on an XPC queue after every change to `clientCount` (ADR 0014). Notifications from different
+    /// connections' queues can arrive in any order, so the receiver reads the count rather than being told it.
+    var clientsChanged: (@Sendable () -> Void)?
+
+    var clientCount: Int { lock.withLock { clients } }
 
     init(service: BridgeService) {
         // ADR 0004: no team identity means no way to validate peers, so refuse to serve at all.
@@ -46,7 +55,40 @@ final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
         log.notice("listening on \(BridgeXPCConfig.machServiceName(), privacy: .public)")
     }
 
+    /// Stops accepting connections if none is open, so the agent can exit without dropping a request it
+    /// accepted. Returns false when a client is connected; `reopen()` undoes a successful close.
+    func closeIfNoClients() -> Bool {
+        lock.withLock {
+            guard clients == 0 else { return false }
+            closed = true
+            return true
+        }
+    }
+
+    func reopen() {
+        lock.withLock { closed = false }
+    }
+
+    /// Counts a new client unless the listener is closed; checked and counted at once so a close cannot slip
+    /// between them.
+    private func admit() -> Bool {
+        guard lock.withLock({ () -> Bool in
+            guard !closed else { return false }
+            clients += 1
+            return true
+        }) else { return false }
+        clientsChanged?()
+        return true
+    }
+
+    private func leave() {
+        lock.withLock { clients -= 1 }
+        clientsChanged?()
+    }
+
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        // Exiting (ADR 0014): a refused peer resends once after 250 ms, which reaches the next instance.
+        guard admit() else { return false }
         // Evaluated by libxpc against the peer's audit token on every message, before the exported object
         // sees it; a mismatch invalidates the connection. Set before resume() so no message slips past.
         connection.setCodeSigningRequirement(requirement)
@@ -54,8 +96,9 @@ final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
         // The pid only labels whose streams these are, for closing a quitting browser's ports; access is
         // decided by the signing requirement above and the browser-asserted origin in each request.
         connection.exportedObject = BridgeEndpoint(service: service, client: ClientID(pid: connection.processIdentifier))
-        connection.invalidationHandler = { [pid = connection.processIdentifier] in
+        connection.invalidationHandler = { [weak self, pid = connection.processIdentifier] in
             log.info("xpc connection from pid \(pid) ended")
+            self?.leave()
         }
         connection.resume()
         return true

@@ -38,7 +38,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        Task { await Pointer.show() }
+        Task {
+            if let agent {
+                await agent.idle.holding { await Pointer.show() }
+            } else {
+                await Pointer.show()
+            }
+        }
         return false
     }
 
@@ -79,6 +85,7 @@ enum AgentService {
 final class Agent {
     let service: BridgeService
     let grants: GrantStore
+    let idle = IdleController()
     private let listener: BridgeListener
     private var observers: [NSObjectProtocol] = []
 
@@ -103,6 +110,7 @@ final class Agent {
         }
         var environment = BridgeService.Environment(
             grants: grants, devices: devices, problems: problems, sites: Self.siteKeys())
+        environment.activityChanged = { [idle] in idle.activityChanged($0) }
         #if WEBSERIAL_DEV
         let pending = DevChooserHook.Pending()
         environment.chooserRequested = { origin in pending.answer(origin) }
@@ -112,6 +120,8 @@ final class Agent {
         pending.service = service
         #endif
         listener = BridgeListener(service: service)
+        listener.clientsChanged = { [idle] in idle.clientsChanged() }
+        idle.start(service: service, listener: listener)
         listener.start()
 
         let service = service
