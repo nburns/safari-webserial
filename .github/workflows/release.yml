@@ -1,0 +1,101 @@
+name: Release
+
+# Pushing a v* tag builds the hookless Release app, signs it with Developer ID, notarizes and staples the app and
+# its DMG (scripts/release.sh), and attaches the DMG and its SHA-256 to a GitHub release for the tag.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   APPLE_TEAM_ID               Apple Developer team ID (10 characters)
+#   DEVELOPER_ID_P12_BASE64     "Developer ID Application" certificate with its private key, exported as .p12, base64
+#   DEVELOPER_ID_P12_PASSWORD   password of that .p12
+#   NOTARY_API_KEY_P8_BASE64    App Store Connect API key (.p8) with Developer access, base64
+#   NOTARY_API_KEY_ID           that key's ID
+#   NOTARY_API_ISSUER_ID        issuer ID (UUID) for a team key; leave unset for an individual key
+# Each step has a local equivalent: make test, scripts/ci-signing.sh, make release-dmg (CONTRIBUTING.md).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      NOTARY_PROFILE: webserial-release
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install tools
+        run: brew install xcodegen shellcheck socat
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+
+      - name: Lint, typecheck, shellcheck
+        run: |
+          set -euo pipefail
+          (cd extension && npm run lint && npm run typecheck)
+          git ls-files -z -- '*.sh' | xargs -0 shellcheck --
+
+      - name: Test
+        run: make test
+
+      - name: Signing configuration
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$APPLE_TEAM_ID" ] || { echo "error: APPLE_TEAM_ID secret is not set" >&2; exit 1; }
+          echo "KEYCHAIN_PATH=$RUNNER_TEMP/release-signing.keychain-db" >> "$GITHUB_ENV"
+          printf '%s\n' "DEVELOPMENT_TEAM = $APPLE_TEAM_ID" "CODE_SIGN_STYLE = Manual" \
+            "CODE_SIGN_IDENTITY = Developer ID Application" > app/Config/Local.xcconfig
+
+      - name: Import signing identity and notary credentials
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          export KEYCHAIN_PASSWORD
+          scripts/ci-signing.sh setup
+
+      - name: Build, sign, notarize, staple
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: NOTARY_KEYCHAIN="$KEYCHAIN_PATH" scripts/release.sh
+
+      - name: Attach to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          gh release create "$TAG" --verify-tag --draft --title "WebSerial for Safari $version" --generate-notes \
+            -- "build/release/WebSerial-$version.dmg" "build/release/WebSerial-$version.dmg.sha256"
+
+      - name: Remove signing keychain
+        if: always() && env.KEYCHAIN_PATH != ''
+        run: scripts/ci-signing.sh cleanup

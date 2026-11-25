@@ -147,6 +147,10 @@ esptool-js over the CP2102 at 921600 baud passed 5 of 5 full flash and verify ru
 - So flashing is no longer bound by the message budget. The remaining time per block is split between the board's flash write and the bridge's per-exchange latency.
 - A longer hold for a write's attached read (500 ms instead of 150 ms) made sync fail: the next write waits behind it. So that knob stays as it is.
 - Separating the board's own time from the bridge's needs a native esptool baseline on the same board. That is follow-up work, not a budget question.
+- Amended in M6 (`docs/performance.md`):
+  - Native esptool writes the same image in 16.8 s.
+  - The extra ~160 ms per block was the transmit pump sending each block's first 255-byte slice alone, ahead of the rest.
+  - With that fixed, the write phase takes 16.0 s and sync 2.7-3.0 s.
 
 ### Native fuzzing
 
@@ -202,6 +206,8 @@ The Arduino touch is: open at 1200 baud, close (the close drops DTR), reopen at 
 What is verified:
 - **PTY suite.** The kernel speed really is 1200, then 115200, and `HUPCL` is set even when the device was left without it. The close replies only after the descriptor is gone. Each step takes under 250 ms.
 - **CP2102 (`scripts/bridge-client.sh touch`).** Open at 1200 takes 72-77 ms, close 110 ms, reopen at 115200 73-82 ms. At 1200 the 115200 REPL does not understand the line, which proves the rate is applied on the wire. After the touch the REPL answers again. The ESP32 ignores the touch, as expected.
+
+- **M6 re-run (2026-11-25), the same five-round check:** open at 1200 took 72-74 ms, close 109-110 ms, reopen 71-74 ms. Every round showed the rate applied and the REPL answering afterwards.
 
 What still needs a real Arduino (an ATmega32U4 or SAMD board, Leonardo or Zero class):
 - that the bootloader starts;

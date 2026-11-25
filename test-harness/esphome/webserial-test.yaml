@@ -1,0 +1,15 @@
+# M6 hardware matrix: a minimal ESPHome firmware to flash with web.esphome.io and watch in its log view.
+#   esphome compile test-harness/esphome/webserial-test.yaml
+# writes .esphome/build/webserial-test/build/firmware.factory.bin next to this file (offset 0, no Wi-Fi).
+esphome:
+  name: webserial-test
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+logger:
+  baud_rate: 115200
+interval:
+  - interval: 2s
+    then:
+      - logger.log: "webserial-test alive"
