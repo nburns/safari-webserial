@@ -56,7 +56,7 @@ Safari creates one extension request (an `NSExtensionContext`) per native messag
 
 - Use the `connectNative` port (not `sendNativeMessage`) for bridge traffic. It degrades by losing a single request instead of rejecting everything for a second.
 - Every request on the native leg carries a sequence number and a timeout (start at 5 s), and the relay retries or fails the operation explicitly. The bridge must never assume a native reply will arrive. Writes must be idempotent by sequence number, so a retry cannot duplicate serial output.
-- Budget: keep steady-state native traffic at or below ~10 messages/s per Safari instance. Aggregate serial data into large chunks (up to 64 KB) under credit-based flow control instead of one message per read event. At 10 × 64 KB/s that is ~640 KB/s, ~7x the fastest common baud rate.
+- Budget: keep steady-state native traffic at or below ~10 messages/s per Safari instance (raised to 20/s after re-measuring on Safari 27; ADR 0013). Aggregate serial data into large chunks (up to 64 KB) under credit-based flow control instead of one message per read event. At 10 × 64 KB/s that is ~640 KB/s, ~7x the fastest common baud rate.
 - Read data flows by background-initiated pull (a pending request answered when data or a timeout arrives) rather than app-initiated `dispatchMessage` push. Pushes are 4-15x slower per message, and are silently dropped when the background is not running (ADR 0005).
 
 ## Consequences
