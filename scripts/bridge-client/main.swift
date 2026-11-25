@@ -255,11 +255,18 @@ func touch(_ link: Link, origin: String, port: String, rounds: Int) async -> Int
     var worst: [String: Duration] = [:]
     for round in 0..<rounds {
         let t0 = clock.now
-        let a = await open(link, origin: origin, port: port, stream: hex(), baud: 1200)
+        let touchStream = hex()
+        let a = await open(link, origin: origin, port: port, stream: touchStream, baud: 1200)
         let t1 = clock.now
         let signals = await link.send("port.getSignals", origin: origin, ["port": port])
+        // Proof the UART really runs at 1200: the 115200 REPL must not be understood.
+        var tx1200 = 0
+        var rx1200 = 0
+        let at1200 = await exchange(link, origin: origin, stream: touchStream, text: "\r\n", expect: ">>> ", tx: &tx1200, rx: &rx1200, timeout: .milliseconds(600))
+        let t1b = clock.now
         let c = await link.send("port.close", origin: origin, ["port": port])
         let t2 = clock.now
+        let garbled = at1200?.error == "TimeoutError"
         let stream = hex()
         let b = await open(link, origin: origin, port: port, stream: stream)
         let t3 = clock.now
@@ -268,11 +275,11 @@ func touch(_ link: Link, origin: String, port: String, rounds: Int) async -> Int
         // The ESP32 is not an Arduino: it ignores the touch, so the REPL must still answer at 115200.
         let alive = await exchange(link, origin: origin, stream: stream, text: "\r\n", expect: ">>> ", tx: &tx, rx: &rx)
         _ = await link.send("port.close", origin: origin, ["port": port])
-        for (name, d) in [("open@1200", t1 - t0), ("close", t2 - t1), ("reopen@115200", t3 - t2), ("touch total", t3 - t0)] {
+        for (name, d) in [("open@1200", t1 - t0), ("close", t2 - t1b), ("reopen@115200", t3 - t2), ("touch total", t3 - t0)] {
             worst[name] = max(worst[name] ?? .zero, d)
         }
-        print("round \(round): open@1200 \(a.error ?? "ok") \(ms(t1 - t0)) ms, signals \(signals.body ?? [:]), close \(c.error ?? "ok") \(ms(t2 - t1)) ms, reopen \(b.error ?? "ok") \(ms(t3 - t2)) ms, repl \(alive.map(\.description) ?? "ok")")
-        if a.error != nil || c.error != nil || b.error != nil || alive != nil { return 1 }
+        print("round \(round): open@1200 \(a.error ?? "ok") \(ms(t1 - t0)) ms, signals \(signals.body ?? [:]), REPL at 1200 \(garbled ? "not understood (rate applied)" : "ANSWERED"), close \(c.error ?? "ok") \(ms(t2 - t1b)) ms, reopen \(b.error ?? "ok") \(ms(t3 - t2)) ms, repl \(alive.map(\.description) ?? "ok")")
+        if a.error != nil || c.error != nil || b.error != nil || alive != nil || !garbled { return 1 }
     }
     print("worst: " + worst.sorted { $0.key < $1.key }.map { "\($0.key) \(ms($0.value)) ms" }.joined(separator: ", "))
     return 0
@@ -327,8 +334,9 @@ func matrix(_ link: Link, origin: String, device: String) async throws -> Int32 
         r = await link.send("hello", origin: nil, ["maxChunkBytes": 1 << 20])
         if r.error == nil { recovered = clock.now - t0 }
     }
-    rows.append(Row(stage: "idle, killed again within 10 s of respawn", expected: "NetworkError (relay) until launchd's throttle ends (<= ~10 s), then ok",
-                    observed: "first \(firstAfterThrottle); ok after \(recovered.map { "\(ms($0)) ms" } ?? "first try")", pass: r.error == nil))
+    let throttled = clock.now - t0
+    rows.append(Row(stage: "idle, killed again within 10 s of respawn", expected: "the request waits out launchd's respawn throttle (up to 10 s), then succeeds",
+                    observed: "first \(firstAfterThrottle); ok after \(recovered.map { "\(ms($0)) ms" } ?? "first try")", pass: r.error == nil && throttled < .seconds(12)))
 
     // Chooser open.
     try await settle(link)

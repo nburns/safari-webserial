@@ -256,18 +256,22 @@ private func write(_ h: Harness, _ data: [UInt8], offset: Int, stream: String = 
         let pty = try PTYPair()
         let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
         let port = try #require(granted(await h.requestPort()))
+        try clearHangUpOnClose(pty.first)
         let baseline = descriptors(on: pty.first)
         let clock = ContinuousClock()
         for _ in 0..<5 {
             let t0 = clock.now
             #expect(await h.open(port, baudRate: 1200).errorName == nil)
             let opened = clock.now
-            #expect(try kernelSpeed(pty.first) == 1200)
+            var atTouch = try kernelAttributes(pty.first)
+            #expect(cfgetospeed(&atTouch) == 1200)
+            #expect(atTouch.c_cflag & tcflag_t(HUPCL) != 0, "closing must drop DTR")
             #expect(await h.send("port.close", ["port": port]).errorName == nil)
             let closed = clock.now
             #expect(descriptors(on: pty.first) == baseline, "close replies only after the descriptor is gone")
             #expect(await h.open(port, stream: hexID("f"), baudRate: 115_200).errorName == nil)
-            #expect(try kernelSpeed(pty.first) == 115_200)
+            var working = try kernelAttributes(pty.first)
+            #expect(cfgetospeed(&working) == 115_200)
             #expect(opened - t0 < .milliseconds(250))
             #expect(closed - opened < .milliseconds(250))
             #expect(clock.now - t0 < .milliseconds(500))
@@ -276,13 +280,24 @@ private func write(_ h: Harness, _ data: [UInt8], offset: Int, stream: String = 
     }
 }
 
-private func kernelSpeed(_ path: String) throws -> Int {
+/// As a previous user of the device might have left it.
+private func clearHangUpOnClose(_ path: String) throws {
     let fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
     guard fd >= 0 else { throw FixtureError("open \(path)") }
     defer { close(fd) }
     var attributes = termios()
     guard tcgetattr(fd, &attributes) == 0 else { throw FixtureError("tcgetattr") }
-    return Int(cfgetospeed(&attributes))
+    attributes.c_cflag &= ~tcflag_t(HUPCL)
+    guard tcsetattr(fd, TCSANOW, &attributes) == 0 else { throw FixtureError("tcsetattr") }
+}
+
+private func kernelAttributes(_ path: String) throws -> termios {
+    let fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+    guard fd >= 0 else { throw FixtureError("open \(path)") }
+    defer { close(fd) }
+    var attributes = termios()
+    guard tcgetattr(fd, &attributes) == 0 else { throw FixtureError("tcgetattr") }
+    return attributes
 }
 
 @Suite struct SiteGrouping {

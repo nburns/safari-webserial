@@ -130,7 +130,9 @@ enum LineSettings {
 
         var cflag = attributes.c_cflag
         cflag &= ~tcflag_t(CSIZE | PARENB | PARODD | CSTOPB | CRTSCTS)
-        cflag |= tcflag_t(CREAD | CLOCAL)
+        // HUPCL: the last close drops DTR (and RTS), which the Arduino 1200-baud touch reset depends on. It is
+        // the default, but a previous user of the device may have cleared it.
+        cflag |= tcflag_t(CREAD | CLOCAL | HUPCL)
         cflag |= tcflag_t(options.dataBits == .seven ? CS7 : CS8)
         if options.stopBits == .two { cflag |= tcflag_t(CSTOPB) }
         switch options.parity {
