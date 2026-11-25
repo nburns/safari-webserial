@@ -15,7 +15,7 @@
 
 ## Components
 
-- **Polyfill** (`extension/src/polyfill`): full `navigator.serial` implementation in the page world over a pluggable transport. Production transport speaks to the content script; the test transport is an in-page fake that lets the WPT `serial/` suite run unmodified.
+- **Polyfill** (`extension/src/polyfill`): full `navigator.serial` implementation in the page world over a pluggable transport. Production transport speaks to the content script; the test transport is an in-page fake that lets the WPT `serial/` suite run unmodified, under Node (`make test`) and in Safari through `test-harness/` (ADR 0012).
 - **Content script** (`extension/src/content`): runs at `document_start` in the isolated world alongside the MAIN-world polyfill, hands it a private `MessagePort` in a per-navigation nonce-tagged handshake, and relays its calls to a `browser.runtime` port (`docs/protocol.md`, "Page channel").
 - **Background** (`extension/src/background`): MV3 service worker; stateless relay that opens the `connectNative` port on demand and reopens it after the worker is torn down (ADR 0005); attaches browser-asserted origin metadata to every request. It serves the `ui.*` port only to this extension's `popup.html`, opens the popup when a tab requests a port, and badges that tab (ADR 0011).
 - **Popup** (`extension/src/popup`, `extension/public/popup.html`): the toolbar popup. A UI-free controller (vitest-tested) drives a thin DOM shell styled with WebKit system colors and fonts. It shows the chooser for the current tab's pending request, otherwise the site-access list (revoke) and insecure-site exceptions (ADR 0011).
@@ -26,6 +26,6 @@
 ## Flow examples
 
 - `requestPort()`: page (user gesture, checked by the content script) → content → background (origin attached, frame and secure-context rules) → appex → XPC → app creates a chooser session while the request is held and re-polled; the background opens the popup, which opens a view of the session (filtered device list, opaque ids) and polls it → the user picks a device → `ui.chooser.select`, checked natively against the session, the offered list and the input guard → grant recorded → random port handle and USB IDs flow back.
-- Data read: the polyfill pulls with `stream.read` (its credit in bytes, plus the offset it has consumed); the app holds the request until `DispatchSourceRead` data is buffered, then replies with everything buffered up to `min(credit, maxChunkBytes)` as base64 back through appex → background → content → polyfill `ReadableStream`. Nothing is pushed (ADR 0005, ADR 0006).
+- Data read: the polyfill pulls with `stream.read` (its credit in bytes, plus the offset it has consumed); the app holds the request until `DispatchSourceRead` data is buffered, then replies with everything buffered up to `min(credit, maxChunkBytes)` as base64 back through appex → background → content → polyfill `ReadableStream`. Nothing is pushed (ADR 0005, ADR 0006). A write that sends bytes carries the port's read, so a command and its answer cost one message (protocol v5, ADR 0012).
 
 See `docs/decisions/` for why, and `docs/protocol.md` for the bridge protocol.

@@ -29,7 +29,7 @@ The content script (isolated world) and the polyfill (MAIN world) are both injec
 - `nonce` is 128 random bits, fresh per document (per navigation). It identifies the channel; the security property comes from the port itself: messages on a `MessagePort` are visible only to its holder, unlike `window.postMessage`, which every listener on the window sees.
 - The content script never listens to `window` messages, so page scripts cannot inject into the relay.
 - The extension declares no `web_accessible_resources`, so pages cannot fingerprint it by resource URL.
-- Release builds expose nothing to the page until M4's `navigator.serial`. Dev builds (`WEBSERIAL_DEV=1`) expose `window.__webserialDev` for end-to-end testing.
+- Release builds expose only `navigator.serial` (and the `Serial`/`SerialPort` interfaces) to the page. Dev builds (`WEBSERIAL_DEV=1`) expose `window.__webserialDev` for end-to-end testing.
 
 ## Call envelope (polyfill ↔ content ↔ background)
 
