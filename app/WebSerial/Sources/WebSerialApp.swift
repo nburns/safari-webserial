@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct WebSerialApp: App {
     init() {
-        SpikeXPCListener.shared.start() // M0 SPIKE
+        BridgeListener.shared.start()
     }
 
     var body: some Scene {

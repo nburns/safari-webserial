@@ -17,7 +17,7 @@ targets:
     platform: macOS
     sources:
       - path: WebSerial/Sources
-      - path: Shared # M0 SPIKE
+      - path: Shared
     entitlements:
       path: WebSerial/WebSerial.entitlements
       properties:
@@ -33,12 +33,13 @@ targets:
     dependencies:
       - target: WebSerialExtension
       - package: SerialCore
+        product: Bridge
     postBuildScripts:
-      # M0 SPIKE: launchd agent so the app-group Mach service is registered with launchd (an
+      # launchd agent so the app-group Mach service is registered with launchd (ADR 0003: an
       # NSXPCListener in a LaunchServices-launched app never becomes reachable by name).
       # outputFiles is load-bearing: without it the new build system may run this after
       # code signing and break the bundle's seal.
-      - name: Write spike launch agent plist
+      - name: Write launch agent plist
         basedOnDependencyAnalysis: false
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/io.burns.webserial.agent.plist
@@ -66,7 +67,7 @@ targets:
     platform: macOS
     sources:
       - path: Extension/Sources
-      - path: Shared # M0 SPIKE
+      - path: Shared
       - path: ../extension/dist
         buildPhase: resources
     entitlements:

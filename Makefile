@@ -2,7 +2,7 @@ XCODEPROJ := app/WebSerial.xcodeproj
 NOTARY_PROFILE ?= hister-safari-notary
 RELEASE_APP := build/DerivedData/Build/Products/Release/WebSerial.app
 
-.PHONY: all ext generate build build-unsigned release release-app notarize notarize-app test clean
+.PHONY: all ext generate build build-unsigned release release-app notarize notarize-app install install-app test clean
 
 all: build
 
@@ -30,6 +30,13 @@ notarize: release
 
 notarize-app:
 	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/notarize.sh "$(RELEASE_APP)"
+
+# Notarize, then point Safari at the result. WEBSERIAL_DEV=1 builds the extension with page-visible dev hooks.
+install: notarize
+	$(MAKE) install-app
+
+install-app:
+	./scripts/install-safari.sh "$(RELEASE_APP)"
 
 test:
 	cd extension && npm test

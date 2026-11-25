@@ -1,119 +1,117 @@
-import AppKit
+import Foundation
 import os
 import SafariServices
 
-// M0 SPIKE: measurement relay to the app's XPC listener. M1 replaces this with the real validated relay.
-private let log = Logger(subsystem: "io.burns.WebSerialExtension", category: "spike")
-private let processStartedAt = Date().timeIntervalSince1970 * 1000
-nonisolated(unsafe) private var requestCount = 0
-private let lock = NSLock()
-nonisolated(unsafe) private var connection: NSXPCConnection?
+// Thin relay (ADR 0001): native-messaging JSON in, same JSON to the app over XPC, the app's reply back out.
+// No protocol logic beyond reading `id` to address a relay-failure reply; the app validates everything.
 
-private func currentConnection() -> NSXPCConnection {
-    lock.lock()
-    defer { lock.unlock() }
-    if let connection { return connection }
-    let c = NSXPCConnection(machServiceName: SpikeConfig.machServiceName(), options: [])
-    c.remoteObjectInterface = NSXPCInterface(with: SpikeXPC.self)
-    c.invalidationHandler = {
-        lock.lock()
-        connection = nil
-        lock.unlock()
-    }
-    c.resume()
-    connection = c
-    return c
-}
+private let log = Logger(subsystem: "io.burns.WebSerialExtension", category: "relay")
 
-private func dropConnection(_ c: NSXPCConnection) {
-    lock.lock()
-    if connection === c { connection = nil }
-    lock.unlock()
-    c.invalidate()
-}
+/// Upper bound on what is forwarded; the app enforces its own, smaller limit.
+private let maxForwardBytes = 128 * 1024 * 1024
+private let retryDelay: DispatchTimeInterval = .milliseconds(250)
 
-private var containingAppURL: URL {
-    Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-}
+// NSXPCConnection is thread-safe but not Sendable; `current` is only touched under `lock`.
+private final class AppConnection: @unchecked Sendable {
+    static let shared = AppConnection()
 
-/// Calls the app over XPC, launching it via NSWorkspace on first failure.
-private func withApp(attempt: Int = 0, _ body: @escaping @Sendable (SpikeXPC) -> Void, failed: @escaping @Sendable (String) -> Void) {
-    let c = currentConnection()
-    let proxy = c.remoteObjectProxyWithErrorHandler { error in
-        dropConnection(c)
-        log.notice("spike xpc error attempt=\(attempt) \(String(describing: error), privacy: .public)")
-        if attempt == 0 {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.addsToRecentItems = false
-            NSWorkspace.shared.openApplication(at: containingAppURL, configuration: config) { app, err in
-                log.notice("spike launch app pid=\(app?.processIdentifier ?? -1) err=\(String(describing: err), privacy: .public)")
-                if let err {
-                    failed("launch failed: \(err)")
-                    return
-                }
-                withApp(attempt: 1, body, failed: failed)
+    private let lock = NSLock()
+    private var current: NSXPCConnection?
+
+    private func connection() -> NSXPCConnection {
+        lock.withLock {
+            if let current { return current }
+            let c = NSXPCConnection(machServiceName: BridgeXPCConfig.machServiceName(), options: [])
+            c.remoteObjectInterface = NSXPCInterface(with: BridgeXPC.self)
+            c.invalidationHandler = { [weak self, weak c] in
+                if let c { self?.drop(c) }
             }
-        } else if attempt < 50 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
-                withApp(attempt: attempt + 1, body, failed: failed)
-            }
-        } else {
-            failed("xpc unavailable: \(error)")
+            c.resume()
+            current = c
+            return c
         }
     }
-    guard let spike = proxy as? SpikeXPC else {
-        failed("proxy type mismatch")
-        return
+
+    private func drop(_ c: NSXPCConnection) {
+        lock.withLock {
+            if current === c { current = nil }
+        }
     }
-    body(spike)
+
+    /// Requests are idempotent by protocol design, so one resend after a connection failure (app restart,
+    /// launchd spawn) is safe.
+    func send(_ request: Data, retries: Int = 1, completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
+        let c = connection()
+        let proxy = c.remoteObjectProxyWithErrorHandler { [weak self] error in
+            self?.drop(c)
+            c.invalidate()
+            guard retries > 0, let self else {
+                completion(.failure(error))
+                return
+            }
+            log.notice("xpc error, retrying: \(String(describing: error), privacy: .public)")
+            DispatchQueue.global().asyncAfter(deadline: .now() + retryDelay) {
+                self.send(request, retries: retries - 1, completion: completion)
+            }
+        }
+        guard let bridge = proxy as? BridgeXPC else {
+            completion(.failure(CocoaError(.featureUnsupported)))
+            return
+        }
+        bridge.handle(request) { completion(.success($0)) }
+    }
 }
 
 final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     func beginRequest(with context: NSExtensionContext) {
-        lock.lock()
-        requestCount += 1
-        let count = requestCount
-        lock.unlock()
+        nonisolated(unsafe) let context = context
+        let message = (context.inputItems.first as? NSExtensionItem)?.userInfo?[SFExtensionMessageKey]
+        let id = requestID(message)
 
-        let message = (context.inputItems.first as? NSExtensionItem)?.userInfo?[SFExtensionMessageKey] as? [String: Any]
-        let id = message?["id"] ?? NSNull()
-        nonisolated(unsafe) let base: [String: Any] = ["id": id, "pid": Int(getpid()), "startedAt": processStartedAt, "count": count]
-
-        nonisolated(unsafe) let ctx = context
-        let reply: @Sendable ([String: Any]) -> Void = { extra in
-            nonisolated(unsafe) let extra = extra
+        let complete: @Sendable (Any) -> Void = { reply in
+            nonisolated(unsafe) let reply = reply
             let item = NSExtensionItem()
-            item.userInfo = [SFExtensionMessageKey: base.merging(extra) { _, new in new }]
-            ctx.completeRequest(returningItems: [item])
+            item.userInfo = [SFExtensionMessageKey: reply]
+            context.completeRequest(returningItems: [item])
         }
-
-        switch message?["op"] as? String {
-        case "info":
-            reply([:])
-        case "log":
-            log.notice("spike ext-log pid=\(getpid()) count=\(count) \(message?["data"] as? String ?? "", privacy: .public)")
-            reply([:])
-        case "sleep":
-            // Long-poll probe: does Safari keep a native request (and its port) open while the reply is pending?
-            let ms = Int(message?["data"] as? String ?? "") ?? 0
-            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(ms)) { reply(["slept": ms]) }
-        case "local":
-            reply(["data": message?["data"] as? String ?? ""])
-        case "xpc":
-            guard let b64 = message?["data"] as? String, let data = Data(base64Encoded: b64) else {
-                reply(["error": "bad data"])
+        let fail: @Sendable (String) -> Void = { reason in
+            log.error("relay failure for request \(id ?? 0): \(reason, privacy: .public)")
+            guard let id else {
+                // Unaddressable; the extension times the request out.
+                context.completeRequest(returningItems: [])
                 return
             }
-            withApp({ app in
-                app.echo(data) { out in reply(["data": out.base64EncodedString()]) }
-            }, failed: { reason in reply(["error": reason]) })
-        case "hello":
-            withApp({ app in
-                app.hello { pid in reply(["appPid": Int(pid)]) }
-            }, failed: { reason in reply(["error": reason]) })
-        default:
-            reply(["error": "unknown op"])
+            complete(["v": 1, "id": id, "type": "error", "error": ["name": "NetworkError", "message": reason]])
         }
+
+        guard let message, JSONSerialization.isValidJSONObject(message),
+              let data = try? JSONSerialization.data(withJSONObject: message)
+        else {
+            fail("message is not a JSON object")
+            return
+        }
+        guard data.count <= maxForwardBytes else {
+            fail("message too large")
+            return
+        }
+        AppConnection.shared.send(data) { result in
+            switch result {
+            case let .success(replyData):
+                guard let reply = try? JSONSerialization.jsonObject(with: replyData) else {
+                    fail("app reply is not JSON")
+                    return
+                }
+                complete(reply)
+            case let .failure(error):
+                fail("WebSerial app unavailable (is it disabled in Login Items?): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func requestID(_ message: Any?) -> Int? {
+        guard let n = (message as? [String: Any])?["id"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(n), n.int64Value >= 1
+        else { return nil }
+        return n.intValue
     }
 }

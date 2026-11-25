@@ -12,13 +12,14 @@
       "js": ["content.js"],
       "run_at": "document_start",
       "all_frames": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["polyfill.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
     }
   ],
-  "permissions": ["nativeMessaging"],
-  "web_accessible_resources": [
-    {
-      "resources": ["polyfill.js"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  "permissions": ["nativeMessaging"]
 }

@@ -1,0 +1,97 @@
+// Dev builds only (WEBSERIAL_DEV=1): page-visible hooks for driving the bridge end to end. Release builds
+// strip this module, so shipped pages see no non-standard globals.
+import { decodeBase64, encodeBase64 } from "../protocol/base64";
+import type { PageBridge } from "./bridge";
+import { StreamReader, StreamWriter, newStreamId } from "./stream";
+
+function pattern(size: number, seed: number): Uint8Array {
+  const out = new Uint8Array(size);
+  for (let i = 0; i < size; i++) out[i] = (i * 31 + seed) & 0xff;
+  return out;
+}
+
+function equal(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function installDevHooks(bridge: PageBridge, nonce: string): void {
+  const echo = async (size: number) => {
+    const sent = pattern(size, size & 0xff);
+    const t0 = performance.now();
+    const res = await bridge.call("echo", { data: encodeBase64(sent) });
+    const ms = performance.now() - t0;
+    return { size, ms: Math.round(ms), ok: equal(decodeBase64(res.data), sent) };
+  };
+
+  const hooks = {
+    nonce,
+    info: () => bridge.call("info", {}),
+    echo,
+    async echoSweep(sizes: number[]) {
+      const out = [];
+      for (const size of sizes) {
+        try {
+          out.push(await echo(size));
+        } catch (err) {
+          out.push({ size, error: `${(err as Error).name}: ${(err as Error).message}` });
+        }
+      }
+      return out;
+    },
+    /** Holds one stream.read open on an empty loopback stream for up to `ms`. */
+    async hold(ms: number) {
+      const negotiated = await bridge.call("info", {});
+      const stream = newStreamId();
+      await bridge.call("loopback.open", { stream });
+      const reader = new StreamReader(bridge, stream, negotiated, ms);
+      const t0 = performance.now();
+      try {
+        const bytes = await reader.read(1);
+        return { requestedMs: ms, maxWaitMs: negotiated.maxWaitMs, elapsedMs: Math.round(performance.now() - t0), bytes: bytes.length };
+      } catch (err) {
+        return { requestedMs: ms, elapsedMs: Math.round(performance.now() - t0), error: `${(err as Error).name}: ${(err as Error).message}` };
+      } finally {
+        await bridge.call("stream.close", { stream });
+      }
+    },
+    /** Streams `total` bytes through a native loopback in `writeSize` writes and verifies them. */
+    async loopback(total: number, writeSize = 4096, readCredit = 1 << 20) {
+      const negotiated = await bridge.call("info", {});
+      const stream = newStreamId();
+      const { credit } = await bridge.call("loopback.open", { stream });
+      const writer = new StreamWriter(bridge, stream, negotiated, credit, negotiated.maxWaitMs);
+      const reader = new StreamReader(bridge, stream, negotiated, negotiated.maxWaitMs);
+      const sent = pattern(total, 7);
+      const received = new Uint8Array(total);
+      const t0 = performance.now();
+      try {
+        const writes: Promise<void>[] = [];
+        for (let i = 0; i < total; i += writeSize) writes.push(writer.write(sent.subarray(i, i + writeSize)));
+        let got = 0;
+        while (got < total) {
+          const bytes = await reader.read(Math.min(readCredit, total - got));
+          received.set(bytes, got);
+          got += bytes.length;
+        }
+        await Promise.all(writes);
+        const secs = (performance.now() - t0) / 1000;
+        const messages = writer.stats.messages + reader.stats.messages;
+        return {
+          total,
+          ok: equal(received, sent),
+          secs: +secs.toFixed(3),
+          MBps: +(total / secs / 1e6).toFixed(2),
+          messagesPerSec: +(messages / secs).toFixed(1),
+          negotiated,
+          writes: writer.stats,
+          reads: reader.stats,
+        };
+      } finally {
+        await bridge.call("stream.close", { stream });
+      }
+    },
+  };
+  Object.defineProperty(window, "__webserialDev", { value: Object.freeze(hooks) });
+}
