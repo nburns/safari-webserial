@@ -1,8 +1,18 @@
-import { BridgeError, CONTENT_PORT_NAME, MAX_CALLS_IN_FLIGHT, type CallRequest, type CallReply, type NativeBody, parseCallRequest } from "../protocol";
+import {
+  BridgeError,
+  CONTENT_PORT_NAME,
+  MAX_CALLS_IN_FLIGHT,
+  UI_PORT_NAME,
+  type CallRequest,
+  type CallReply,
+  type NativeBody,
+  parseCallRequest,
+} from "../protocol";
 import { InsecureExceptions } from "./exceptions";
 import { NativeLink } from "./native";
 import { crossOriginFrameError, senderOrigin } from "./origin";
 import { TokenBucket } from "./rate";
+import { ChooserTracker, isPopupSender, serveUiPort } from "./ui";
 
 const NATIVE_APP_ID = "io.burns.WebSerial";
 
@@ -10,11 +20,35 @@ const NATIVE_APP_ID = "io.burns.WebSerial";
 const bucket = new TokenBucket(30, 10);
 const link = new NativeLink({ connect: () => browser.runtime.connectNative(NATIVE_APP_ID), bucket });
 const exceptions = new InsecureExceptions(() => link.request("config", {}, null));
+const tracker = new ChooserTracker((tabId, waiting) => {
+  browser.action.setBadgeText({ tabId, text: waiting ? "1" : "" }).catch((err: unknown) => console.warn("[webserial] badge", err));
+});
 
-async function handle(req: CallRequest, origin: string): Promise<unknown> {
+/**
+ * A new gesture-initiated requestPort (the content script admitted it) opens the popup chooser, as Chrome
+ * opens its chooser. Safari allows openPopup() without a gesture (ADR 0011); if it fails anyway, the badge
+ * stays on the tab and the request waits for the user to click the toolbar button.
+ */
+function chooserRequested(): void {
+  browser.action.openPopup().catch((err: unknown) => console.warn("[webserial] openPopup failed; badge only", err));
+}
+
+async function handle(req: CallRequest, origin: string, tabId: number | undefined): Promise<unknown> {
   if (req.type === "info") return link.negotiated();
-  // Every call other than info maps 1:1 onto the native request of the same name and body.
-  return link.request(req.type, req.body as NativeBody<typeof req.type>, origin);
+  if (req.type !== "serial.requestPort") {
+    // Every call other than info maps 1:1 onto the native request of the same name and body.
+    return link.request(req.type, req.body as NativeBody<typeof req.type>, origin);
+  }
+  const request = req.body.request;
+  if (tracker.note(tabId, origin, request)) chooserRequested();
+  try {
+    const result = await link.request("serial.requestPort", req.body, origin);
+    if (result.status === "granted") tracker.settle(origin, request);
+    return result;
+  } catch (err) {
+    tracker.settle(origin, request);
+    throw err;
+  }
 }
 
 /** Why this frame may not use Web Serial, or null. Checked per call so exception changes apply. */
@@ -32,6 +66,15 @@ function toWire(cid: number, err: unknown): CallReply {
 }
 
 browser.runtime.onConnect.addListener((port) => {
+  if (port.name === UI_PORT_NAME) {
+    if (!isPopupSender(port.sender, browser.runtime.id, browser.runtime.getURL("popup.html"))) {
+      console.warn("[webserial] rejecting ui port not opened by the popup");
+      port.disconnect();
+      return;
+    }
+    serveUiPort(port, { link, tracker, exceptionsChanged: () => exceptions.invalidate() });
+    return;
+  }
   if (port.name !== CONTENT_PORT_NAME) {
     port.disconnect();
     return;
@@ -46,8 +89,11 @@ browser.runtime.onConnect.addListener((port) => {
   }
   let open = true;
   let inFlight = 0;
+  // requestPort ids seen on this port: the page went away when it disconnects, so its badge goes too.
+  const requests = new Set<string>();
   port.onDisconnect.addListener(() => {
     open = false;
+    for (const request of requests) tracker.settle(origin, request);
   });
   const reply = (message: CallReply): void => {
     if (!open) return;
@@ -74,10 +120,11 @@ browser.runtime.onConnect.addListener((port) => {
       return;
     }
     inFlight++;
+    if (req.type === "serial.requestPort") requests.add(req.body.request);
     accessError(port.sender, origin)
       .then((denied) => {
         if (denied !== null) throw denied;
-        return handle(req, origin);
+        return handle(req, origin, port.sender?.tab?.id);
       })
       .then(
         (body) => reply({ cid: req.cid, type: "result", body }),

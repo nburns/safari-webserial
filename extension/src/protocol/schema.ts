@@ -114,3 +114,8 @@ export function array<T>(element: Check<T>, maxLength: number): Check<T[]> {
     return value.map((item, i) => element(item, `${path}[${i}]`));
   };
 }
+
+/** A value that may be `null` (but not absent). */
+export function nullable<T>(check: Check<T>): Check<T | null> {
+  return (value, path) => (value === null ? null : check(value, path));
+}

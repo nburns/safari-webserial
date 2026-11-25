@@ -7,6 +7,7 @@ import {
   integer,
   isPlainObject,
   literal,
+  nullable,
   object,
   oneOf,
   oneOfNumbers,
@@ -17,7 +18,7 @@ import {
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -36,6 +37,9 @@ export const MAX_FILTERS = 64;
 
 /** runtime.Port name used between content scripts and the background. */
 export const CONTENT_PORT_NAME = "webserial";
+
+/** runtime.Port name used between the toolbar popup and the background (ADR 0011). */
+export const UI_PORT_NAME = "webserial-ui";
 
 export const ERROR_NAMES = [
   // Web Serial DOMException names (https://wicg.github.io/serial/)
@@ -169,6 +173,49 @@ const portSchemas = {
 
 const negotiated = object({ maxChunkBytes: integer(1, MAX_DATA_BYTES), maxWaitMs: waitMs });
 
+// Extension UI (the toolbar popup; ADR 0011). Never callable from pages: CALLS does not include them, and the
+// background accepts them only on the popup's own port. They carry no page origin on the native leg.
+const text = (max: number) => string(/^[^]*$/, max);
+const session = hexId;
+const chooserDevice = object({ device: hexId, name: text(300), detail: text(300) });
+const grantEntry = object({
+  port: portId,
+  origin,
+  name: text(300),
+  remembered: flag,
+  inUse: flag,
+  usbVendorId: optional(u16),
+  usbProductId: optional(u16),
+});
+const uiSchemas = {
+  "ui.state": schema(
+    object({}),
+    object({
+      grants: array(grantEntry, 4096),
+      insecureOrigins: array(origin, 4096),
+      pending: array(origin, 4096),
+      problems: array(text(1000), 64),
+    }),
+  ),
+  "ui.revoke": schema(object({ port: portId }), object({})),
+  "ui.exception.add": schema(object({ origin }), object({})),
+  "ui.exception.remove": schema(object({ origin }), object({})),
+  // `origin` names the pending requestPort to show; the reply is the only place a device list ever appears.
+  "ui.chooser.open": schema(
+    object({ origin }),
+    object({
+      session,
+      origin,
+      devices: array(chooserDevice, 256),
+      guardMs: integer(0, 60_000),
+      ttlMs: integer(1, 600_000),
+    }),
+  ),
+  "ui.chooser.poll": schema(object({ session }), object({ devices: array(chooserDevice, 256) })),
+  "ui.chooser.select": schema(object({ session, device: hexId, remember: flag }), object({})),
+  "ui.chooser.cancel": schema(object({ session }), object({})),
+};
+
 /** Calls made by the polyfill; relayed by the content script and answered by the background. */
 export const CALLS = {
   info: schema(object({}), negotiated),
@@ -179,10 +226,18 @@ export const CALLS = {
 /** Requests on the native leg (background -> appex -> app). */
 export const NATIVE = {
   hello: schema(object({ maxChunkBytes: integer(1, MAX_DATA_BYTES) }), negotiated),
-  // The background's own: plain-HTTP origins the user excepted in the app (ADR 0002).
+  // The background's own: plain-HTTP origins the user excepted (ADR 0002).
   config: schema(object({}), object({ insecureOrigins: array(origin, 4096) })),
   ...sharedSchemas,
   ...portSchemas,
+  ...uiSchemas,
+};
+
+/** Calls made by the toolbar popup, answered by the background (`ui.context`) or relayed natively. */
+export const UI_CALLS = {
+  // The pending requestPort of the popup's tab, if any; tracked by the background from content-script traffic.
+  "ui.context": schema(object({ tabId: optional(integer(0, MAX_ID)) }), object({ pendingOrigin: nullable(origin) })),
+  ...uiSchemas,
 };
 
 export type CallType = keyof typeof CALLS;
@@ -192,13 +247,22 @@ export type CallResult<T extends CallType> = ReturnType<(typeof CALLS)[T]["resul
 export type NativeBody<T extends NativeType> = ReturnType<(typeof NATIVE)[T]["request"]>;
 export type NativeResult<T extends NativeType> = ReturnType<(typeof NATIVE)[T]["result"]>;
 export type Negotiated = CallResult<"info">;
+export type UiType = keyof typeof UI_CALLS;
+export type UiBody<T extends UiType> = ReturnType<(typeof UI_CALLS)[T]["request"]>;
+export type UiResult<T extends UiType> = ReturnType<(typeof UI_CALLS)[T]["result"]>;
+export type ChooserDevice = ReturnType<typeof chooserDevice>;
+export type GrantEntry = ReturnType<typeof grantEntry>;
 
 export const CALL_TYPES = Object.keys(CALLS) as CallType[];
 export const NATIVE_TYPES = Object.keys(NATIVE) as NativeType[];
+export const UI_TYPES = Object.keys(UI_CALLS) as UiType[];
 
-/** Native requests originated by a page carry its browser-asserted origin; hello and config are the background's own. */
+/**
+ * Native requests originated by a page carry its browser-asserted origin; hello, config and the popup's ui.*
+ * are the extension's own.
+ */
 export function nativeTypeNeedsOrigin(type: NativeType): boolean {
-  return type !== "hello" && type !== "config";
+  return type !== "hello" && type !== "config" && !type.startsWith("ui.");
 }
 
 // Polyfill <-> content <-> background leg.
@@ -213,6 +277,18 @@ export type CallReply =
 export function parseCallRequest(value: unknown): CallRequest {
   const envelope = object({ cid: id, type: oneOf(CALL_TYPES), body: (v) => v })(value, "call");
   return { ...envelope, body: CALLS[envelope.type].request(envelope.body, "call.body") } as CallRequest;
+}
+
+export type UiRequest = { [T in UiType]: { cid: number; type: T; body: UiBody<T> } }[UiType];
+
+/** Validates a popup call's envelope and body. */
+export function parseUiRequest(value: unknown): UiRequest {
+  const envelope = object({ cid: id, type: oneOf(UI_TYPES), body: (v) => v })(value, "call");
+  return { ...envelope, body: UI_CALLS[envelope.type].request(envelope.body, "call.body") } as UiRequest;
+}
+
+export function parseUiResult<T extends UiType>(type: T, body: unknown): UiResult<T> {
+  return UI_CALLS[type].result(body, "reply.body") as UiResult<T>;
 }
 
 /** Validates the envelope only; the caller checks `body` against the schema of the call it made. */
@@ -263,7 +339,7 @@ export function parseOrigin(value: unknown): string {
 export const BASE_TIMEOUT_MS = 5000;
 
 /** Per-attempt native timeout: held requests add their hold time, big payloads add transfer time. */
-export function timeoutFor(type: CallType | NativeType, body: unknown): number {
+export function timeoutFor(type: CallType | NativeType | UiType, body: unknown): number {
   const b = body as { waitMs?: number; data?: string };
   const held = type === "stream.read" || type === "stream.write" || type === "serial.requestPort";
   const wait = held ? (b.waitMs ?? 0) : 0;

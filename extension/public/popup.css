@@ -1,0 +1,89 @@
+/* Native macOS look: system font and sizes, WebKit's system colors (they track light/dark, accent and
+   contrast settings), native controls, no custom widgets beyond an NSTableView-like device list. */
+:root {
+  color-scheme: light dark;
+  --secondary: -apple-system-secondary-label;
+  --separator: -apple-system-separator;
+  --accent: -apple-system-control-accent;
+  --selected: -apple-system-selected-content-background;
+  --selected-text: -apple-system-alternate-selected-text;
+  --unfocused-selected: -apple-system-unemphasized-selected-content-background;
+  --list-bg: -apple-system-control-background;
+  --warn: -apple-system-orange;
+  --danger: -apple-system-red;
+}
+html, body {
+  /* Safari's popover draws its own material; painting over it would look like a web page. */
+  background: transparent;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  width: 380px;
+  font: -apple-system-body;
+  font-size: 13px;
+  color: CanvasText;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+main { padding: 12px 20px 20px; }
+h1 { font: -apple-system-headline; font-size: 13px; font-weight: 600; margin: 0; }
+h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+h3 { font-size: 11px; font-weight: 400; color: var(--secondary); margin: 8px 0 2px; }
+p { margin: 4px 0 0; }
+ul { list-style: none; margin: 0; padding: 0; }
+.origin, .detail, .empty { font-size: 11px; color: var(--secondary); }
+.origin { -webkit-user-select: text; user-select: text; word-break: break-all; }
+.warning { font-size: 11px; color: var(--warn); }
+.error { font-size: 11px; color: var(--danger); }
+.empty { padding: 8px 0; }
+
+/* Chooser */
+.chooser header { margin-bottom: 12px; }
+.devices {
+  margin: 0;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  background: var(--list-bg);
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.devices:focus-visible { outline: -webkit-focus-ring-color auto 3px; }
+.device { display: flex; flex-direction: column; padding: 3px 8px; border-radius: 4px; }
+.device[aria-selected="true"] { background: var(--unfocused-selected); }
+.devices:focus .device[aria-selected="true"] { background: var(--selected); color: var(--selected-text); }
+.devices:focus .device[aria-selected="true"] .detail { color: var(--selected-text); opacity: 0.85; }
+.device-name { overflow-wrap: anywhere; }
+.remember { display: flex; gap: 6px; align-items: center; margin-top: 12px; }
+.remember input { margin: 0; }
+
+footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+button { font: -apple-system-body; font-size: 13px; }
+button.primary:not(:disabled) {
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--accent);
+  color: white;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 12px;
+  box-shadow: 0 0.5px 1px rgb(0 0 0 / 0.25);
+}
+button.destructive { color: var(--danger); }
+
+/* Management */
+.group { margin-top: 20px; }
+.group:first-child { margin-top: 8px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--separator); }
+.row:last-child { border-bottom: 0; }
+.row-text { display: flex; flex-direction: column; min-width: 0; }
+.confirm { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin: 4px 0 6px; }
+.confirm span { flex: 1; text-align: right; font-size: 11px; color: var(--secondary); }
+.group > button { margin-top: 8px; }
+.draft input[type="text"] { width: 100%; margin-top: 8px; font: -apple-system-body; font-size: 13px; }
+.draft footer { margin-top: 12px; }

@@ -30,3 +30,20 @@ declare namespace browser.runtime {
   function connect(connectInfo?: { name?: string }): Port;
   function connectNative(application: string): Port;
 }
+
+declare namespace browser.runtime {
+  function getURL(path: string): string;
+}
+
+declare namespace browser.action {
+  /** Safari opens the popup without a user gesture (ADR 0011); other browsers may reject. */
+  function openPopup(): Promise<void>;
+  function setBadgeText(details: { text: string; tabId?: number }): Promise<void>;
+}
+
+declare namespace browser.tabs {
+  interface Tab {
+    id?: number;
+  }
+  function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
+}
