@@ -148,7 +148,7 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 ## Reliability and pacing
 
 - Background per-attempt timeout: 5 s, plus `waitMs` for held requests, plus 1 ms per 1000 base64 characters. Up to 3 attempts with backoff; then `NetworkError`. Error replies from the app are final and never retried.
-- Every native send, including hello and resends, takes a token from a bucket of 30 refilled at 10/s, which keeps steady-state traffic within Safari's native-messaging budget (ADR 0006). Tokens are shared fairly between sites (start-time fair queuing, keyed by the same site as the app's quotas; the extension's own requests are one more key), so a busy site cannot delay another site's messages by more than one of its own (ADR 0013).
+- Every native send, including hello and resends, takes a token from a bucket of 30 refilled at 20/s, which keeps steady-state traffic within Safari's native-messaging budget (ADR 0006, re-measured in ADR 0013). Tokens are shared fairly between sites (start-time fair queuing, keyed by the same site as the app's quotas; the extension's own requests are one more key), so a busy site cannot delay another site's messages by more than one of its own (ADR 0013).
 - The polyfill has a last-resort deadline of 10x the per-attempt timeout so no call can hang forever.
 - The appex resends once over a fresh XPC connection after a connection error (app restart or launchd spawn); otherwise it replies `NetworkError`.
 

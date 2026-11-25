@@ -21,8 +21,9 @@ declare const __WEBSERIAL_DEV__: boolean;
 
 const NATIVE_APP_ID = "io.burns.WebSerial";
 
-// ~10 messages/s sustained with headroom for short bursts, well under the ~150-in-a-few-seconds cap (ADR 0006).
-const bucket = new TokenBucket(30, 10);
+// 20 messages/s sustained, two thirds of where Safari starts dropping requests (~30/s), with a burst of 30
+// (bursts of 150 were lossless); measured with the dev rate probe (ADR 0013).
+const bucket = new TokenBucket(30, 20);
 const suffixes = new PublicSuffixList(suffixRules);
 const link = new NativeLink({
   connect: () => browser.runtime.connectNative(NATIVE_APP_ID),

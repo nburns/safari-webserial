@@ -10,14 +10,14 @@ export interface ProbeSpec {
   seconds: number;
   /** echo payload size in bytes. */
   bytes: number;
-  /** Requests kept held (loopback reads, waitMs 20 s) throughout, to see whether parked requests count. */
+  /** Requests kept held (loopback reads, waitMs 20 s) throughout, to see whether parked requests count. At most 4 (the per-site loopback quota). */
   holds: number;
 }
 
 export function isProbeSpec(value: unknown): value is ProbeSpec {
   const v = value as Partial<Record<keyof ProbeSpec, unknown>> | null;
   const n = (x: unknown, max: number) => typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= max;
-  return v !== null && typeof v === "object" && n(v.perSecond, 1000) && n(v.seconds, 600) && n(v.bytes, 1 << 20) && n(v.holds, 256);
+  return v !== null && typeof v === "object" && n(v.perSecond, 1000) && n(v.seconds, 600) && n(v.bytes, 1 << 20) && n(v.holds, 4);
 }
 
 function hex(n: number): string {
@@ -40,9 +40,12 @@ export async function nativeRateProbe(link: NativeLink, origin: string, spec: Pr
     const stream = hex(0xbeef0000 + h);
     holders.push(
       (async () => {
-        await link.probeOnce("loopback.open", { stream }, origin).catch(note);
-        while (holding) {
-          await link.probeOnce("stream.read", { stream, offset: 0, maxBytes: 1, waitMs: 20_000 }, origin).catch(note);
+        try {
+          await link.probeOnce("loopback.open", { stream }, origin);
+          while (holding) await link.probeOnce("stream.read", { stream, offset: 0, maxBytes: 1, waitMs: 20_000 }, origin);
+        } catch (err) {
+          // A holder that failed stops: retrying at once would add unpaced traffic and skew the measurement.
+          note(err);
         }
         await link.probeOnce("stream.close", { stream }, origin).catch(note);
       })(),

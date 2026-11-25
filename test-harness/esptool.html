@@ -54,7 +54,8 @@ async function report(result) {
   // The tail of the on-page log, so a failure can be diagnosed from results/esptool.json alone.
   result.log = out.innerText.split("\n").slice(-400).join("\n");
   const trace = window.__transport?.traceLog;
-  if (trace) result.trace = trace.split("\n").slice(-300).map((l) => l.slice(0, 240)).join("\n");
+  // Timestamped lines only (the hex dumps between them would crowd out the timing).
+  if (trace) result.trace = trace.split("\n").filter((l) => l.startsWith("TRACE")).slice(-600).map((l) => l.slice(0, 160)).join("\n");
   window.__esptoolResult = result;
   const res = await fetch("/results", {
     method: "POST",
