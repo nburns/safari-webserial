@@ -1,5 +1,11 @@
 // Minimal typings for the WebExtension APIs this extension uses (no runtime dependency on a polyfill).
 
+// Text files bundled as strings by esbuild's "text" loader.
+declare module "*.txt" {
+  const text: string;
+  export default text;
+}
+
 declare namespace browser.runtime {
   interface Event<F extends (...args: never[]) => void> {
     addListener(listener: F): void;

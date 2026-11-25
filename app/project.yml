@@ -18,6 +18,9 @@ targets:
     sources:
       - path: WebSerial/Sources
       - path: Shared
+      # Groups origins by site for per-site quotas (ADR 0013).
+      - path: ../third_party/psl/public_suffix_rules.txt
+        buildPhase: resources
     entitlements:
       path: WebSerial/WebSerial.entitlements
       properties:

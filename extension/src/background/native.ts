@@ -37,6 +37,8 @@ interface Pending {
 export interface NativeLinkOptions {
   connect: () => browser.runtime.Port;
   bucket: TokenBucket;
+  /** The bucket lane for a page origin: its site, so subdomains share one fair share (ADR 0013). */
+  laneOf?: (origin: string) => string;
   log?: (message: string) => void;
 }
 
@@ -48,6 +50,8 @@ export interface NativeLinkOptions {
 export class NativeLink {
   private conn: Conn | null = null;
   private nextId = 1;
+  /** Native ports opened so far; each one after the first means Safari dropped the previous (dev probe). */
+  portsOpened = 0;
   private readonly log: (message: string) => void;
 
   constructor(private readonly opts: NativeLinkOptions) {
@@ -62,9 +66,21 @@ export class NativeLink {
     return this.withRetries(type, async () => {
       const conn = this.ready();
       await conn.negotiated;
-      await this.opts.bucket.take();
+      await this.opts.bucket.take(origin === null ? "" : (this.opts.laneOf?.(origin) ?? origin));
       return (await this.send(conn, type, body, origin)) as NativeResult<T>;
     });
+  }
+
+  /**
+   * One attempt, unpaced and never retried: for the dev rate probe (ADR 0013), which must see Safari's
+   * losses instead of having the bucket prevent them and retries hide them. Resolves with the round trip.
+   */
+  async probeOnce(type: NativeType, body: unknown, origin: string | null): Promise<number> {
+    const conn = this.ready();
+    await conn.negotiated;
+    const t0 = performance.now();
+    await this.send(conn, type, body, origin);
+    return performance.now() - t0;
   }
 
   /** Runs `attempt` until it succeeds, fails definitively, or exhausts MAX_ATTEMPTS lost tries. */
@@ -86,6 +102,7 @@ export class NativeLink {
   private ready(): Conn {
     if (this.conn !== null && !this.conn.closed) return this.conn;
     const port = this.opts.connect();
+    this.portsOpened++;
     const conn: Conn = { port, negotiated: Promise.resolve() as never, pending: new Map(), closed: false };
     this.conn = conn;
     port.onMessage.addListener((message) => this.onMessage(conn, message));

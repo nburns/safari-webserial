@@ -31,6 +31,9 @@ export function installDevHooks(bridge: PageBridge, nonce: string): void {
     /** Raw bridge call, for probing the protocol directly. */
     call: <T extends CallType>(type: T, body: CallBody<T>) => bridge.call(type, body),
     info: () => bridge.call("info", {}),
+    /** Native-leg rate probe (ADR 0013): {perSecond, seconds, bytes, holds}. */
+    probe: (spec: { perSecond: number; seconds: number; bytes: number; holds: number }) =>
+      bridge.devCall("dev.probe", spec, (spec.seconds + 60) * 1000),
     echo,
     async echoSweep(sizes: number[]) {
       const out = [];

@@ -19,7 +19,11 @@ await build({
   format: "iife",
   target: "safari17",
   sourcemap: false,
+  // Drops `if (__WEBSERIAL_DEV__)` branches (and what only they use) from release builds; names are kept.
+  minifySyntax: true,
   define: { __WEBSERIAL_DEV__: JSON.stringify(dev) },
+  // The Public Suffix List rules (third_party/psl), bundled into the background as a string (ADR 0013).
+  loader: { ".txt": "text" },
   logLevel: "info",
 });
 

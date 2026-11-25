@@ -3,7 +3,7 @@ import SerialCore
 
 /// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 5
+    public static let version = 6
     /// Most ports one serial.watch may list as known.
     public static let maxKnownPorts = 256
     /// Most filters one requestPort may carry; far more than any real page needs.
@@ -193,6 +193,11 @@ extension Envelope {
         } catch {
             return .failure(ParseFailure(id: nil, violation: ProtocolViolation(path: "request", detail: "not JSON")))
         }
+        do throws(ProtocolViolation) {
+            try DuplicateKeys.check(json)
+        } catch {
+            return .failure(ParseFailure(id: nil, violation: error))
+        }
         var readableID: Int?
         do throws(ProtocolViolation) {
             var f = try Fields(object, path: "request")
@@ -374,7 +379,7 @@ extension Reply {
             object["id"] = id
             object["type"] = "error"
             // Messages can quote attacker-chosen field names; the extension rejects messages over 1000 chars.
-            object["error"] = ["name": error.name.rawValue, "message": String(error.message.prefix(500))]
+            object["error"] = ["name": error.name.rawValue, "message": error.message.truncatedUTF16(500)]
         }
         do {
             // Escaped slashes would double the size of base64 data in the worst case, and Safari drops
@@ -423,5 +428,30 @@ public enum Origin {
         if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "[::1]" { return true }
         let octets = host.split(separator: ".", omittingEmptySubsequences: false)
         return octets.count == 4 && octets[0] == "127" && octets.allSatisfy { UInt8($0) != nil }
+    }
+}
+
+/// The XPC peer a request came through: the appex process serving one browser (ADR 0013). Used only to
+/// close a quitting browser's streams promptly, never for access decisions.
+public struct ClientID: Hashable, Sendable {
+    public let pid: Int32
+
+    public init(pid: Int32) {
+        self.pid = pid
+    }
+
+    /// Requests made in-process (tests).
+    public static let local = ClientID(pid: 0)
+}
+
+extension String {
+    /// At most `limit` UTF-16 code units, the unit JavaScript's `length` counts, never splitting a surrogate
+    /// pair. `prefix(_:)` counts grapheme clusters, which a single combining-mark cluster can stretch to
+    /// any length.
+    func truncatedUTF16(_ limit: Int) -> String {
+        guard utf16.count > limit else { return self }
+        var end = utf16.index(utf16.startIndex, offsetBy: limit)
+        while end > utf16.startIndex, String.Index(end, within: unicodeScalars) == nil { end = utf16.index(before: end) }
+        return String(String.UnicodeScalarView(unicodeScalars[..<end]))
     }
 }

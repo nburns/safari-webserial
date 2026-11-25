@@ -101,7 +101,8 @@ final class Agent {
             problems.append("Serial devices cannot be listed: \(error).")
             log.error("device monitor failed: \(String(describing: error), privacy: .public)")
         }
-        var environment = BridgeService.Environment(grants: grants, devices: devices, problems: problems)
+        var environment = BridgeService.Environment(
+            grants: grants, devices: devices, problems: problems, sites: Self.siteKeys())
         #if WEBSERIAL_DEV
         let pending = DevChooserHook.Pending()
         environment.chooserRequested = { origin in pending.answer(origin) }
@@ -115,15 +116,41 @@ final class Agent {
 
         let service = service
         // Session grants last as long as the Safari session. With Safari and Safari Technology Preview both
-        // running, either one quitting ends them (stricter than tracking each separately).
+        // running, either one quitting ends them (stricter than tracking each separately). Its pages are gone
+        // too, quit or crashed: the streams its appex process used close now instead of at the idle sweep.
+        // The appex may outlive the browser by a moment, so this looks again shortly after (ADR 0013).
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             guard let id = app?.bundleIdentifier, id == "com.apple.Safari" || id == "com.apple.SafariTechnologyPreview" else { return }
-            log.notice("Safari quit; ending session permissions")
-            Task { await service.endSession() }
+            log.notice("\(id, privacy: .public) quit; ending session permissions and closing its streams")
+            Task {
+                await service.endSession()
+                for delay in [0, 1, 3] as [Double] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    await service.closeStreams(ofClientsWhere: { !Agent.isRunning($0.pid) })
+                }
+            }
         })
+    }
+}
+
+extension Agent {
+    nonisolated static func isRunning(_ pid: Int32) -> Bool {
+        kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// Per-site quotas group origins by the Public Suffix List bundled from third_party/psl (ADR 0013).
+    static func siteKeys() -> SiteKeys {
+        guard let url = Bundle.main.url(forResource: "public_suffix_rules", withExtension: "txt"),
+              let rules = try? String(contentsOf: url, encoding: .ascii)
+        else {
+            log.error("public suffix rules missing; quotas fall back to one group per host")
+            return .perHost
+        }
+        let list = PublicSuffixList(rules: rules)
+        return list.isEmpty ? .perHost : SiteKeys(list)
     }
 }
 

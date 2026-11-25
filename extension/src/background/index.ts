@@ -11,14 +11,24 @@ import {
 import { InsecureExceptions } from "./exceptions";
 import { NativeLink } from "./native";
 import { crossOriginFrameError, senderOrigin } from "./origin";
+import { isProbeSpec, nativeRateProbe } from "./probe";
 import { TokenBucket } from "./rate";
+import { PublicSuffixList, siteOf } from "./site";
 import { ChooserTracker, isPopupSender, serveUiPort } from "./ui";
+import suffixRules from "../../../third_party/psl/public_suffix_rules.txt";
+
+declare const __WEBSERIAL_DEV__: boolean;
 
 const NATIVE_APP_ID = "io.burns.WebSerial";
 
 // ~10 messages/s sustained with headroom for short bursts, well under the ~150-in-a-few-seconds cap (ADR 0006).
 const bucket = new TokenBucket(30, 10);
-const link = new NativeLink({ connect: () => browser.runtime.connectNative(NATIVE_APP_ID), bucket });
+const suffixes = new PublicSuffixList(suffixRules);
+const link = new NativeLink({
+  connect: () => browser.runtime.connectNative(NATIVE_APP_ID),
+  bucket,
+  laneOf: (origin) => siteOf(origin, suffixes),
+});
 const exceptions = new InsecureExceptions(() => link.request("config", {}, null));
 const tracker = new ChooserTracker((tabId, waiting) => {
   browser.action.setBadgeText({ tabId, text: waiting ? "1" : "" }).catch((err: unknown) => console.warn("[webserial] badge", err));
@@ -35,6 +45,7 @@ function chooserRequested(): void {
 
 async function handle(req: CallRequest, origin: string, tabId: number | undefined): Promise<unknown> {
   if (req.type === "info") return link.negotiated();
+  if (req.type === "ports.held") return {};
   if (req.type !== "serial.requestPort") {
     // Every call other than info maps 1:1 onto the native request of the same name and body.
     return link.request(req.type, req.body as NativeBody<typeof req.type>, origin);
@@ -113,6 +124,17 @@ browser.runtime.onConnect.addListener((port) => {
   };
 
   port.onMessage.addListener((message) => {
+    if (__WEBSERIAL_DEV__) {
+      const m = message as { cid?: unknown; type?: unknown; body?: unknown } | null;
+      if (m?.type === "dev.probe" && typeof m.cid === "number" && isProbeSpec(m.body)) {
+        const cid = m.cid;
+        nativeRateProbe(link, origin, m.body).then(
+          (body) => reply({ cid, type: "result", body }),
+          (err: unknown) => reply(toWire(cid, err)),
+        );
+        return;
+      }
+    }
     let req: CallRequest;
     try {
       req = parseCallRequest(message);
@@ -129,6 +151,9 @@ browser.runtime.onConnect.addListener((port) => {
     }
     inFlight++;
     if (req.type === "serial.requestPort") requests.add(req.body.request);
+    // A content script whose page held ports open across a worker restart declares them again, so they still
+    // close when the page goes away. It can only name ports for its own origin, which it could close anyway.
+    if (req.type === "ports.held") for (const handle of req.body.ports) opened.add(handle);
     accessError(port.sender, origin)
       .then((denied) => {
         if (denied !== null) throw denied;

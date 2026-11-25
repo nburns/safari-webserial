@@ -18,6 +18,7 @@ interface Waiter {
   resolve: (body: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  raw?: boolean;
 }
 
 /** The polyfill's end of the page channel: typed request/response calls over the handshake MessagePort. */
@@ -42,6 +43,20 @@ export class PageBridge {
     });
   }
 
+  /** Dev builds only: a call outside the typed schema (the rate probe), result unparsed. */
+  devCall(type: string, body: unknown, deadlineMs: number): Promise<unknown> {
+    const cid = this.nextCid++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiters.delete(cid);
+        reject(new BridgeError("TimeoutError", `${type} got no reply within ${deadlineMs} ms`));
+      }, deadlineMs);
+      // "info" only to satisfy the waiter's type; the result is passed through below.
+      this.waiters.set(cid, { type: "info", resolve, reject, timer, raw: true });
+      this.port.postMessage({ cid, type, body });
+    });
+  }
+
   private onReply(data: unknown): void {
     let reply: CallReply;
     try {
@@ -56,6 +71,10 @@ export class PageBridge {
     clearTimeout(waiter.timer);
     if (reply.type === "error") {
       waiter.reject(new BridgeError(reply.error.name, reply.error.message));
+      return;
+    }
+    if (waiter.raw === true) {
+      waiter.resolve(reply.body);
       return;
     }
     try {

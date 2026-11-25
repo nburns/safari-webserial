@@ -19,14 +19,17 @@ struct Decoded {
     let id: Int
     let body: [String: Any]?
     let errorName: String?
+    var errorMessage: String? = nil
 }
 
-func call(_ service: BridgeService, _ data: Data) async -> Decoded {
-    let raw: Data = await service.handle(data)
+func call(_ service: BridgeService, _ data: Data, client: ClientID = .local) async -> Decoded {
+    let raw: Data = await service.handle(data, client: client)
     let reply = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
     #expect(reply["v"] as? Int == BridgeProtocol.version)
     let error = reply["error"] as? [String: Any]
-    return Decoded(id: reply["id"] as! Int, body: reply["body"] as? [String: Any], errorName: error?["name"] as? String)
+    return Decoded(
+        id: reply["id"] as! Int, body: reply["body"] as? [String: Any], errorName: error?["name"] as? String,
+        errorMessage: error?["message"] as? String)
 }
 
 func b64(_ bytes: [UInt8]) -> String { Data(bytes).base64EncodedString() }
@@ -113,7 +116,7 @@ func bytes(_ body: [String: Any]?) -> [UInt8] {
         l.maxWaitMs = wait
         l.loopbackCapacity = capacity
         l.maxChunkBytes = 6
-        l.maxStreamsPerOrigin = 2
+        l.maxLoopbackStreamsPerSite = 2
         return l
     }
 
@@ -204,7 +207,8 @@ func bytes(_ body: [String: Any]?) -> [UInt8] {
         _ = await call(service, request("loopback.open", ["stream": streamA]))
         _ = await call(service, request("stream.write", ["stream": streamA, "offset": 0, "data": b64([1]), "waitMs": 0]))
         let other = request("stream.read", origin: "https://evil.example", ["stream": streamA, "offset": 0, "maxBytes": 8, "waitMs": 0])
-        #expect(await call(service, other).errorName == "InvalidStateError")
+        // Indistinguishable from a stream that is gone.
+        #expect(await call(service, other).errorName == "NetworkError")
     }
 
     @Test func closeWakesAHeldRead() async {
@@ -217,7 +221,7 @@ func bytes(_ body: [String: Any]?) -> [UInt8] {
         #expect(await call(service, request("stream.close", ["stream": streamA])).errorName == nil)
     }
 
-    @Test func limitsStreamsPerOrigin() async {
+    @Test func limitsLoopbackStreamsPerSite() async {
         let service = BridgeService(limits: limits())
         for c in ["a", "b"] {
             #expect(await call(service, request("loopback.open", ["stream": String(repeating: c, count: 32)])).errorName == nil)

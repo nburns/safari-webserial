@@ -5,16 +5,20 @@ import Security
 
 private let log = Logger(subsystem: "io.burns.WebSerial", category: "bridge")
 
+/// One per connection, so requests are attributed to the appex process (one per browser) they came from.
 private final class BridgeEndpoint: NSObject, BridgeXPC {
     private let service: BridgeService
+    private let client: ClientID
 
-    init(service: BridgeService) {
+    init(service: BridgeService, client: ClientID) {
         self.service = service
+        self.client = client
     }
 
     func handle(_ request: Data, reply: @escaping @Sendable (Data) -> Void) {
         let service = service
-        Task { reply(await service.handle(request)) }
+        let client = client
+        Task { reply(await service.handle(request, client: client)) }
     }
 }
 
@@ -22,7 +26,7 @@ private final class BridgeEndpoint: NSObject, BridgeXPC {
 /// (ADR 0004). Peers that fail the code-signing requirement never reach the endpoint.
 final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let listener: NSXPCListener
-    private let endpoint: BridgeEndpoint
+    private let service: BridgeService
     private let requirement: String
 
     init(service: BridgeService) {
@@ -31,7 +35,7 @@ final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
             fatalError("app is not signed with a team identity; XPC peer validation impossible")
         }
         requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(BridgeXPCConfig.appexIdentifier)\""
-        endpoint = BridgeEndpoint(service: service)
+        self.service = service
         listener = NSXPCListener(machServiceName: BridgeXPCConfig.machServiceName())
         super.init()
         listener.delegate = self
@@ -47,7 +51,9 @@ final class BridgeListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
         // sees it; a mismatch invalidates the connection. Set before resume() so no message slips past.
         connection.setCodeSigningRequirement(requirement)
         connection.exportedInterface = NSXPCInterface(with: BridgeXPC.self)
-        connection.exportedObject = endpoint
+        // The pid only labels whose streams these are, for closing a quitting browser's ports; access is
+        // decided by the signing requirement above and the browser-asserted origin in each request.
+        connection.exportedObject = BridgeEndpoint(service: service, client: ClientID(pid: connection.processIdentifier))
         connection.invalidationHandler = { [pid = connection.processIdentifier] in
             log.info("xpc connection from pid \(pid) ended")
         }

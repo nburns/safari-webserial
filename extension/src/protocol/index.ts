@@ -18,7 +18,7 @@ import {
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -252,6 +252,9 @@ const uiSchemas = {
 /** Calls made by the polyfill; relayed by the content script and answered by the background. */
 export const CALLS = {
   info: schema(object({}), negotiated),
+  // The content script's own (it refuses it from the page): ports its page holds open, re-declared to a new
+  // background worker so they still close when the page goes away (ADR 0013).
+  "ports.held": schema(object({ ports: array(portId, 256) }), object({})),
   ...sharedSchemas,
   ...portSchemas,
 };

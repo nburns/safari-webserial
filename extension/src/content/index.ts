@@ -10,6 +10,8 @@ import {
 import { HANDSHAKE_TYPE, type Handshake } from "../protocol/channel";
 import { activationGate } from "./activation";
 
+declare const __WEBSERIAL_DEV__: boolean;
+
 // Resends after the background worker is torn down mid-request (ADR 0005); calls are idempotent.
 const MAX_RESENDS = 2;
 
@@ -67,6 +69,16 @@ function start(): void {
     if (background !== null) return background;
     const port = browser.runtime.connect({ name: CONTENT_PORT_NAME });
     background = port;
+    if (opened.size > 0) {
+      // A new background worker knows nothing of this page's open ports; tell it, so they still close when
+      // the page goes away. Ids from the top of the range: the reply finds no caller and is dropped.
+      const held: CallRequest = { cid: closingCid--, type: "ports.held", body: { ports: [...opened].slice(0, 256) } };
+      try {
+        port.postMessage(held);
+      } catch (err) {
+        console.warn("[webserial] re-declaring open ports failed", err);
+      }
+    }
     port.onMessage.addListener((message) => {
       let reply: CallReply;
       try {
@@ -101,6 +113,15 @@ function start(): void {
   };
 
   page.onmessage = (event: MessageEvent<unknown>) => {
+    if (__WEBSERIAL_DEV__) {
+      // The dev rate probe (background/probe.ts): relayed as is; release builds drop this branch.
+      const m = event.data as { cid?: unknown; type?: unknown } | null;
+      if (m?.type === "dev.probe" && typeof m.cid === "number" && !inFlight.has(m.cid)) {
+        inFlight.set(m.cid, { request: m as CallRequest, resends: MAX_RESENDS });
+        connect().postMessage(m);
+        return;
+      }
+    }
     let request: CallRequest;
     try {
       request = parseCallRequest(event.data);
@@ -109,6 +130,12 @@ function start(): void {
       if (typeof cid === "number" && Number.isSafeInteger(cid) && cid > 0 && !inFlight.has(cid)) {
         fail(cid, new BridgeError("DataError", String(err)));
       }
+      return;
+    }
+    if (request.type === "ports.held") {
+      // The content script's own message; a page has no business sending it.
+      const error = new BridgeError("DataError", "ports.held is not a page call").toWire();
+      page.postMessage({ cid: request.cid, type: "error", error } satisfies CallReply);
       return;
     }
     if (inFlight.has(request.cid)) {

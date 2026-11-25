@@ -67,6 +67,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         nonisolated(unsafe) let context = context
         let message = (context.inputItems.first as? NSExtensionItem)?.userInfo?[SFExtensionMessageKey]
         let id = requestID(message)
+        // The extension only accepts replies of its own protocol version; echoing the request's keeps a relay
+        // failure a typed, final error instead of a dropped reply and a timeout.
+        let version = protocolVersion(message)
 
         let complete: @Sendable (Any) -> Void = { reply in
             nonisolated(unsafe) let reply = reply
@@ -81,7 +84,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 context.completeRequest(returningItems: [])
                 return
             }
-            complete(["v": 1, "id": id, "type": "error", "error": ["name": "NetworkError", "message": reason]])
+            complete(["v": version, "id": id, "type": "error", "error": ["name": "NetworkError", "message": reason]])
         }
 
         guard let message, JSONSerialization.isValidJSONObject(message),
@@ -111,6 +114,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 fail("WebSerial app unavailable (is it disabled in Login Items?): \(error.localizedDescription)")
             }
         }
+    }
+
+    private func protocolVersion(_ message: Any?) -> Int {
+        guard let n = (message as? [String: Any])?["v"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(n)
+        else { return 0 }
+        return n.intValue
     }
 
     private func requestID(_ message: Any?) -> Int? {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A request the schema rejects. Carries the request id when it could be read, so the reply can be routed.
@@ -122,5 +123,77 @@ struct Fields {
         if let extra = dict.keys.sorted().first(where: { !consumed.contains($0) }) {
             throw ProtocolViolation(path: "\(path).\(extra)", detail: "unknown field")
         }
+    }
+}
+
+/// JSONSerialization keeps the first of two equal keys in an object; JavaScript's JSON.parse keeps the last.
+/// Nothing on the relay path can produce a duplicate (every hop serializes a dictionary), so one means a
+/// hand-made message whose meaning depends on the parser. Rejected rather than guessed (ADR 0013).
+enum DuplicateKeys {
+    /// `json` must already have parsed: this scanner assumes well-formed JSON.
+    static func check(_ json: Data) throws(ProtocolViolation) {
+        let duplicate: String? = json.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            // One entry per open container: the keys seen so far for an object, nil for an array.
+            var stack: [Set<String>?] = []
+            var expectingKey = false
+            var i = 0
+            while i < bytes.count {
+                switch bytes[i] {
+                case UInt8(ascii: "{"):
+                    stack.append([])
+                    expectingKey = true
+                case UInt8(ascii: "["):
+                    stack.append(nil)
+                    expectingKey = false
+                case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                    stack.removeLast()
+                    expectingKey = false
+                case UInt8(ascii: ","):
+                    expectingKey = stack.last.map { $0 != nil } ?? false
+                case UInt8(ascii: ":"):
+                    expectingKey = false
+                case UInt8(ascii: "\""):
+                    // Strings are most of a request (base64 data): find their end with memchr, not byte by byte.
+                    let start = i + 1
+                    var escaped = false
+                    var end = start
+                    while true {
+                        guard let q = memchr(raw.baseAddress! + end, Int32(UInt8(ascii: "\"")), bytes.count - end) else {
+                            end = bytes.count
+                            break
+                        }
+                        end = raw.baseAddress!.distance(to: UnsafeRawPointer(q))
+                        var backslashes = 0
+                        while end - backslashes - 1 >= start, bytes[end - backslashes - 1] == UInt8(ascii: "\\") { backslashes += 1 }
+                        if backslashes > 0 { escaped = true }
+                        if backslashes % 2 == 0 { break }
+                        end += 1
+                    }
+                    if !escaped, memchr(raw.baseAddress! + start, Int32(UInt8(ascii: "\\")), end - start) != nil { escaped = true }
+                    i = end
+                    if expectingKey, var keys = stack.last ?? nil {
+                        let rawKey = UnsafeBufferPointer(rebasing: bytes[start..<i])
+                        let key = escaped ? unescape(rawKey) : String(decoding: rawKey, as: UTF8.self)
+                        if !keys.insert(key).inserted { return key }
+                        stack[stack.count - 1] = keys
+                    }
+                default:
+                    break
+                }
+                i += 1
+            }
+            return nil
+        }
+        if let duplicate {
+            throw ProtocolViolation(path: "request", detail: "duplicate key \(duplicate.truncatedUTF16(64))")
+        }
+    }
+
+    private static func unescape(_ raw: UnsafeBufferPointer<UInt8>) -> String {
+        var quoted = Data([UInt8(ascii: "\"")])
+        quoted.append(contentsOf: raw)
+        quoted.append(UInt8(ascii: "\""))
+        return (try? JSONSerialization.jsonObject(with: quoted, options: .fragmentsAllowed)) as? String ?? String(decoding: raw, as: UTF8.self)
     }
 }
