@@ -1,5 +1,6 @@
 import type { GrantEntry } from "../protocol";
 import type { ChooserView, ManageView, PopupController, View } from "./model";
+import { originLabel } from "./origin";
 
 // Thin DOM shell over PopupController. Text from the app (device names, origins, errors) is only ever set as
 // textContent, never parsed as HTML.
@@ -29,6 +30,20 @@ function usbIds(grant: GrantEntry): string | null {
   if (grant.usbVendorId === undefined || grant.usbProductId === undefined) return null;
   const hex = (n: number) => n.toString(16).toUpperCase().padStart(4, "0");
   return `USB ${hex(grant.usbVendorId)}:${hex(grant.usbProductId)}`;
+}
+
+/**
+ * One-line origin: the scheme stays, the host truncates from its start (CSS), the full origin is the tooltip.
+ * The host span is right-to-left so it overflows at its start; the LRMs keep "[::1]:8443" in LTR order.
+ */
+function originText(origin: string, tag: "span" | "h3" | "p" = "span"): HTMLElement {
+  const { scheme, host } = originLabel(origin);
+  return h(tag, { class: "origin", title: origin }, h("span", { class: "scheme" }, scheme), h("span", { class: "host" }, `\u200E${host}\u200E`));
+}
+
+/** A single-line row label: primary text, then subdued secondary text that truncates first. */
+function rowLabel(name: string, detail: string): HTMLElement {
+  return h("span", { class: "label", title: detail === "" ? name : `${name}\n${detail}` }, h("span", { class: "name" }, name), detail !== "" && h("span", { class: "detail" }, detail));
 }
 
 /** Arrow keys move the selection like an NSTableView; double-click picks and connects. */
@@ -68,8 +83,7 @@ function deviceList(v: ChooserView, c: PopupController): HTMLElement {
           onclick: () => c.choose(d.device),
           ondblclick: () => (c.choose(d.device), void c.connect()),
         },
-        h("span", { class: "device-name" }, d.name),
-        h("span", { class: "detail" }, d.detail),
+        rowLabel(d.name, d.detail),
       ),
     ),
   );
@@ -88,7 +102,7 @@ function chooser(v: ChooserView, c: PopupController): HTMLElement {
       "header",
       {},
       h("h1", { id: "chooser-title" }, `“${v.host}” wants to connect to a serial port`),
-      h("p", { class: "origin" }, v.origin),
+      originText(v.origin, "p"),
     ),
     v.insecure &&
       h(
@@ -120,23 +134,15 @@ function manage(v: ManageView, c: PopupController): HTMLElement {
     return h(
       "li",
       { class: "row" },
-      h(
-        "div",
-        { class: "row-text" },
-        h("span", { class: "device-name" }, grant.name),
-        h(
-          "span",
-          { class: "detail" },
-          [usbIds(grant), grant.remembered ? "Remembered" : "Until Safari quits", grant.inUse ? "In use" : null]
-            .filter((x) => x !== null)
-            .join(" · "),
-        ),
+      rowLabel(
+        grant.name,
+        [usbIds(grant), grant.remembered ? "Remembered" : "Until Safari quits", grant.inUse ? "In use" : null].filter((x) => x !== null).join(" · "),
       ),
       confirming
         ? h(
             "div",
             { class: "confirm", role: "alert" },
-            h("span", {}, "The site’s connection closes immediately."),
+            h("span", {}, "The connection closes immediately."),
             h("button", { type: "button", "data-focus": `keep-${grant.port}`, onclick: () => c.cancelRevoke() }, "Keep"),
             h("button", { type: "button", class: "destructive", "data-focus": `revoke-${grant.port}`, disabled: v.busy, onclick: () => void c.revoke(grant.port) }, "Revoke"),
           )
@@ -160,7 +166,7 @@ function manage(v: ManageView, c: PopupController): HTMLElement {
           "ul",
           {},
           ...v.pending.map((origin) =>
-            h("li", { class: "row" }, h("span", { class: "origin" }, origin), h("button", { type: "button", "data-focus": `choose-${origin}`, onclick: () => void c.showChooser(origin) }, "Choose…")),
+            h("li", { class: "row" }, originText(origin), h("button", { type: "button", "data-focus": `choose-${origin}`, onclick: () => void c.showChooser(origin) }, "Choose…")),
           ),
         ),
       ),
@@ -170,7 +176,7 @@ function manage(v: ManageView, c: PopupController): HTMLElement {
       titled && h("h2", {}, "Site Access"),
       v.sites.length === 0
         ? h("p", { class: "empty" }, "No site has access to a serial device.")
-        : h("div", {}, ...v.sites.map((site) => h("div", { class: "site" }, h("h3", { class: "origin" }, site.origin), h("ul", {}, ...site.grants.map(grantRow))))),
+        : h("div", {}, ...v.sites.map((site) => h("div", { class: "site" }, originText(site.origin, "h3"), h("ul", {}, ...site.grants.map(grantRow))))),
     ),
   );
 }

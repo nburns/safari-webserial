@@ -11,6 +11,7 @@
   --list-bg: -apple-system-control-background;
   --warn: -apple-system-orange;
   --danger: -apple-system-red;
+  --gutter: 12px;
 }
 html, body {
   /* Safari's popover draws its own material; painting over it would look like a web page. */
@@ -19,9 +20,14 @@ html, body {
 *, *::before, *::after { box-sizing: border-box; }
 body {
   margin: 0;
-  width: 380px;
+  width: 340px;
+  /* Long lists scroll inside the popup; the chooser's controls stay pinned below its device list. */
+  max-height: 480px;
+  display: flex;
+  flex-direction: column;
   font: -apple-system-body;
   font-size: 13px;
+  line-height: 16px;
   color: CanvasText;
   -webkit-user-select: none;
   user-select: none;
@@ -30,52 +36,72 @@ body {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
-main { padding: 12px 20px 20px; }
-h1 { font: -apple-system-headline; font-size: 13px; font-weight: 600; margin: 0; }
-h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
-h3 { font-size: 11px; font-weight: 400; color: var(--secondary); margin: 8px 0 2px; }
-p { margin: 4px 0 0; }
+main { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; }
+main > * { padding: 10px var(--gutter) 12px; }
+section { display: flex; flex-direction: column; min-height: 0; }
+h1 { font: -apple-system-headline; font-size: 13px; line-height: 16px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 11px; line-height: 14px; font-weight: 600; margin: 0 0 2px; }
+p { margin: 2px 0 0; }
 ul { list-style: none; margin: 0; padding: 0; }
-.origin, .detail, .empty { font-size: 11px; color: var(--secondary); }
-.origin { -webkit-user-select: text; user-select: text; word-break: break-all; }
+.detail, .empty { font-size: 11px; color: var(--secondary); }
 .warning { font-size: 11px; color: var(--warn); }
 .error { font-size: 11px; color: var(--danger); }
-.empty { padding: 8px 0; }
+.empty { padding: 6px 0; }
+button { font: -apple-system-body; font-size: 13px; }
+
+/* One line: the scheme stays, the host is cut from its start so the domain and port stay readable. */
+.origin {
+  display: flex;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--secondary);
+  white-space: nowrap;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.origin .scheme { flex: none; }
+.origin .host { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+
+/* Name first, then the subdued detail, which gives up its space before the name does. */
+.label { display: flex; align-items: baseline; gap: 6px; flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.label .name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.label .detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* Chooser */
-.chooser header { margin-bottom: 12px; }
+.chooser header { margin-bottom: 8px; }
 .banner {
   display: flex;
   gap: 6px;
   align-items: baseline;
   margin-bottom: 8px;
-  padding: 6px 8px;
+  padding: 4px 8px;
   border-radius: 6px;
   background: color-mix(in srgb, var(--warn) 14%, transparent);
   font-size: 11px;
+  line-height: 14px;
 }
 .banner p { margin: 0; }
 .banner-icon { color: var(--warn); }
 .devices {
+  flex: 0 1 auto;
+  min-height: 34px;
   margin: 0;
   border: 1px solid var(--separator);
   border-radius: 6px;
   background: var(--list-bg);
-  max-height: 200px;
   overflow-y: auto;
   padding: 4px;
 }
 .devices:focus-visible { outline: -webkit-focus-ring-color auto 3px; }
-.device { display: flex; flex-direction: column; padding: 3px 8px; border-radius: 4px; }
+.device { display: flex; align-items: center; height: 24px; padding: 0 6px; border-radius: 4px; }
 .device[aria-selected="true"] { background: var(--unfocused-selected); }
 .devices:focus .device[aria-selected="true"] { background: var(--selected); color: var(--selected-text); }
 .devices:focus .device[aria-selected="true"] .detail { color: var(--selected-text); opacity: 0.85; }
-.device-name { overflow-wrap: anywhere; }
-.remember { display: flex; gap: 6px; align-items: center; margin-top: 12px; }
-.remember input { margin: 0; }
-
-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-button { font: -apple-system-body; font-size: 13px; }
+.remember { display: flex; gap: 6px; align-items: center; margin-top: 8px; flex: none; }
+.remember input { margin: 0; flex: none; }
+.chooser > .error { flex: none; }
+footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; flex: none; }
 button.primary:not(:disabled) {
   appearance: none;
   -webkit-appearance: none;
@@ -88,12 +114,15 @@ button.primary:not(:disabled) {
 }
 button.destructive { color: var(--danger); }
 
-/* Management */
-.group { margin-top: 20px; }
-.group:first-child { margin-top: 8px; }
-.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--separator); }
-.row:last-child { border-bottom: 0; }
-.row-text { display: flex; flex-direction: column; min-width: 0; }
-.confirm { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin: 4px 0 6px; }
-.confirm span { flex: 1; text-align: right; font-size: 11px; color: var(--secondary); }
-.site:first-child h3 { margin-top: 0; }
+/* Management: the whole list scrolls; row controls are small-size. */
+.manage { overflow-y: auto; padding-top: 6px; }
+.manage button { font-size: 11px; flex: none; }
+.group + .group { margin-top: 12px; }
+.site { padding: 4px 0; border-top: 1px solid var(--separator); }
+.site:first-child { border-top: 0; padding-top: 0; }
+.site > .origin { font-weight: 600; margin: 2px 0 1px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 24px; }
+.row > .label { flex: 1 1 0; }
+.row > .origin { flex: 1 1 0; font-size: 13px; line-height: 16px; color: CanvasText; }
+.confirm { flex-basis: 100%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 4px; }
+.confirm span { flex: 1; min-width: 0; font-size: 11px; color: var(--secondary); }
