@@ -1,10 +1,11 @@
 # M3 — Security core
 
-- [ ] Native chooser window: device list, origin displayed prominently, filters applied natively
-- [ ] Grant store in App Group container (0600): per-origin + per-device, ephemeral and persistent grants
-- [ ] Origin plumbing end-to-end from background `sender` metadata; native side keys everything on it
-- [ ] Management UI: list grants, revoke (takes effect on live connections), insecure-origin exceptions (ADR 0002)
-- [ ] `getPorts()` returns only granted ports; `forget()` works
-- [ ] XPC peer validation enforced (same team ID + appex bundle ID)
-- [ ] App runs as accessory (LSUIElement) with windows only for chooser/management
-- [ ] Security tests: no enumeration without grant, no cross-origin leakage, revocation, foreign XPC client rejected
+- [x] Native chooser window: device list, origin displayed prominently, filters applied natively (UI-free core in `Bridge/Chooser.swift`, non-activating floating panel in the app; ADR 0009, 0010)
+- [x] Grant store in App Group container (0600): per-origin + per-device, ephemeral and persistent grants (verified on disk: 0600 file in 0700 dir; persistent grant survived an agent restart under the same handle)
+- [x] Origin plumbing end-to-end from background `sender` metadata; native side keys everything on it (cross-origin frames refused, checked in Safari)
+- [ ] Management UI: list grants, revoke (takes effect on live connections), insecure-origin exceptions (ADR 0002) — built; revocation path verified in Safari via `forget()` and in tests on five paths; awaiting the manual UI check (revoke an in-use port, add/remove an exception)
+- [x] `getPorts()` returns only granted ports; `forget()` works (Safari + CP2102: held read failed with NetworkError 122 ms after forget, device lock released)
+- [x] XPC peer validation enforced (same team ID + appex bundle ID) (`scripts/xpc-peer-test.sh` against the installed agent)
+- [x] App runs as accessory (LSUIElement) with windows only for chooser/management (Finder launch hands off to the launchd agent; ADR 0010)
+- [x] Security tests: no enumeration without grant, no cross-origin leakage, revocation, foreign XPC client rejected (`BridgeTests/SecurityTests.swift`, `extension/tests/security.test.ts`, `scripts/xpc-peer-test.sh`)
+- [ ] Human verification: one real chooser flow (no dev hook) — requested
