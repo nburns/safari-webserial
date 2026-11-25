@@ -16,7 +16,7 @@
 import Darwin
 import Foundation
 
-let protocolVersion = 6
+let protocolVersion = 7
 
 // MARK: Plumbing
 
@@ -539,7 +539,7 @@ func fuzzXPC(_ link: Link, seed: UInt64, iterations: Int) async -> Int32 {
     let service = link.service
     let shapes: [(String, Protocol, @Sendable (Any, @escaping @Sendable () -> Void) -> Void)] = [
         ("NSString argument", FuzzString.self, { proxy, done in (proxy as? FuzzString)?.handle("{}" as NSString) { _ in done() } }),
-        ("NSDictionary argument", FuzzDictionary.self, { proxy, done in (proxy as? FuzzDictionary)?.handle(["v": 6] as NSDictionary) { _ in done() } }),
+        ("NSDictionary argument", FuzzDictionary.self, { proxy, done in (proxy as? FuzzDictionary)?.handle(["v": protocolVersion] as NSDictionary) { _ in done() } }),
         ("NSArray argument", FuzzArray.self, { proxy, done in (proxy as? FuzzArray)?.handle([1, "x"] as NSArray) { _ in done() } }),
         ("NSNumber argument", FuzzNumber.self, { proxy, done in (proxy as? FuzzNumber)?.handle(42) { _ in done() } }),
         ("nil Data", FuzzOptional.self, { proxy, done in (proxy as? FuzzOptional)?.handle(nil) { _ in done() } }),
@@ -579,7 +579,7 @@ func fuzzXPC(_ link: Link, seed: UInt64, iterations: Int) async -> Int32 {
 
     // Malformed JSON over the real interface.
     for i in 0..<iterations {
-        var bytes = Data(#"{"v":6,"id":1,"type":"echo","origin":"https://a.example","body":{"data":""}}"#.utf8)
+        var bytes = Data(#"{"v":\#(protocolVersion),"id":1,"type":"echo","origin":"https://a.example","body":{"data":""}}"#.utf8)
         for _ in 0..<Int.random(in: 1...6, using: &rng) { bytes[Int.random(in: 0..<bytes.count, using: &rng)] = UInt8.random(in: 0...255, using: &rng) }
         let c = NSXPCConnection(machServiceName: service, options: [])
         c.remoteObjectInterface = NSXPCInterface(with: BridgeXPC.self)
