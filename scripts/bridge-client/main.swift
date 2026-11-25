@@ -12,6 +12,7 @@
 //   bridge-client <service> touch <origin> <port> [rounds]                  1200-baud touch timing
 //   bridge-client <service> matrix <origin> <device-substring>              agent kill-and-reconnect matrix
 //   bridge-client <service> fuzz-xpc <seed> <iterations>                     XPC message-shape fuzzing
+//   bridge-client <service> churn <calls> [calls-per-connection]            heap census across many calls (ADR 0014)
 import Darwin
 import Foundation
 
@@ -602,6 +603,64 @@ func fuzzXPC(_ link: Link, seed: UInt64, iterations: Int) async -> Int32 {
     return failures == 0 ? 0 : 1
 }
 
+// MARK: Churn (ADR 0014)
+
+/// Instances of `className` in the agent's heap, from heap(1).
+func heapCount(_ pid: Int32, _ className: String) -> Int? {
+    let line = run("/usr/bin/heap", [String(pid)]).split(separator: "\n").first { $0.split(separator: " ").contains(Substring(className)) }
+    return line?.split(separator: " ").first.flatMap { Int($0) }
+}
+
+/// The agent's physical footprint in bytes, from footprint(1).
+func footprintBytes(_ pid: Int32) -> String {
+    run("/usr/bin/footprint", [String(pid)]).split(separator: "\n").first { $0.contains("Footprint:") }.map(String.init) ?? "?"
+}
+
+/// `calls` requests mixing accepted and rejected ones (secure-context refusal, malformed request, unknown
+/// stream) with loopback streams opened and closed, over fresh connections every `perConnection` calls.
+/// Prints the agent's XPC rich-error census before and after.
+func churn(_ link: Link, calls: Int, perConnection: Int) async -> Int32 {
+    _ = await link.send("hello", origin: nil, ["maxChunkBytes": 1024])
+    guard let pid = agentPID() else {
+        print("agent not running")
+        return 1
+    }
+    let before = heapCount(pid, "OS_xpc_rich_error") ?? 0
+    print("agent \(pid): OS_xpc_rich_error \(before) before; \(footprintBytes(pid))")
+    let origin = "https://churn.example"
+    var made = 0
+    var onConnection = 0
+    var failures = 0
+    func expect(_ r: Reply, _ error: String?) {
+        made += 1
+        onConnection += 1
+        if r.error != error { failures += 1 }
+    }
+    while made < calls {
+        if onConnection >= perConnection {
+            link.reset()
+            onConnection = 0
+        }
+        let stream = hex()
+        expect(await link.send("hello", origin: nil, ["maxChunkBytes": 1024]), nil)
+        expect(await link.send("serial.getPorts", origin: origin, [:]), nil)
+        expect(await link.send("serial.getPorts", origin: "http://churn.example", [:]), "SecurityError")
+        expect(await link.send("serial.nope", origin: origin, [:]), "DataError")
+        expect(await link.send("loopback.open", origin: origin, ["stream": stream]), nil)
+        expect(await link.send("stream.write", origin: origin, ["stream": stream, "offset": 0, "data": "AAEC", "waitMs": 0]), nil)
+        expect(await link.send("stream.close", origin: origin, ["stream": stream]), nil)
+    }
+    link.reset()
+    try? await Task.sleep(for: .seconds(1))
+    guard agentPID() == pid else {
+        print("FAIL: agent pid changed during the run")
+        return 1
+    }
+    let after = heapCount(pid, "OS_xpc_rich_error") ?? 0
+    print("agent \(pid): \(made) calls, \(failures) unexpected replies; OS_xpc_rich_error \(after) after (+\(after - before)); \(footprintBytes(pid))")
+    return failures == 0 ? 0 : 1
+}
+
 // MARK: Main
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -656,6 +715,8 @@ do {
         status = try await matrix(link, origin: a[0], device: a[1])
     case "fuzz-xpc":
         status = await fuzzXPC(link, seed: UInt64(a[0]) ?? 1, iterations: Int(a[1]) ?? 500)
+    case "churn":
+        status = await churn(link, calls: Int(a[0]) ?? 10_000, perConnection: a.count > 1 ? Int(a[1]) ?? Int.max : Int.max)
     default:
         FileHandle.standardError.write(Data("unknown command \(args[2])\n".utf8))
         status = 64
