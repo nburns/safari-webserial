@@ -1,6 +1,6 @@
 # Bridge protocol
 
-Version 1 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
+Version 2 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
 
 ```
 page world (polyfill)  ──MessagePort──  content script  ──runtime.Port──  background
@@ -14,14 +14,15 @@ page world (polyfill)  ──MessagePort──  content script  ──runtime.Po
 ## Principles
 
 - Strict validation on every hop that receives from a less trusted one: content script (from the page), background (from the content script), app (from the appex). Unknown fields, unknown types, wrong JSON types, non-integers, out-of-range values and malformed base64 are errors, never ignored.
-- Origins are attached by the background from browser-asserted `sender` metadata (`sender.url`, cross-checked with `sender.origin` when present). Pages never state their own origin. The app keys all state on it.
+- Origins are attached by the background from browser-asserted `sender` metadata (`sender.url`, cross-checked with `sender.origin` when present). Pages never state their own origin. The app keys all state on it: streams, pending choosers, grants and open ports (ADR 0009).
+- Pages never see device lists. The only device data that crosses the bridge is the USB vendor and product ID of a port the origin was granted (`getInfo()`).
 - Binary data is standard padded base64 (RFC 4648 section 4) in JSON on every leg. The XPC hop carries the same JSON bytes; the appex does not parse beyond reading `id` to address a relay-failure reply.
 - Every request is idempotent, so any layer may resend it after a timeout or a dropped connection (ADR 0006).
 - The app never pushes. Everything app-to-page is the reply to a request (ADR 0005, ADR 0006).
 
 ## Page channel
 
-The content script (isolated world) and the polyfill (MAIN world) are both injected at `document_start`, in secure contexts only, before any page script runs. The content script creates a `MessageChannel` and posts `{type: "webserial.channel", nonce}` to its own window with `port2` transferred. The polyfill's capture-phase `message` listener claims the first such handshake, stops its propagation, removes itself, and keeps the port in a closure.
+The content script (isolated world) and the polyfill (MAIN world) are both injected at `document_start`, before any page script runs. In secure contexts the content script hands over the channel at once. On plain-HTTP pages (not cross-origin frames) it first asks the background, with an `info` call, whether the user excepted the origin in the app (ADR 0002); only then does it hand over the channel, so the handshake arrives after page scripts may have started (a page that forges an earlier handshake only talks to itself). The content script creates a `MessageChannel` and posts `{type: "webserial.channel", nonce}` to its own window with `port2` transferred. The polyfill's capture-phase `message` listener claims the first such handshake, stops its propagation, removes itself, and keeps the port in a closure.
 
 - `nonce` is 128 random bits, fresh per document (per navigation). It identifies the channel; the security property comes from the port itself: messages on a `MessagePort` are visible only to its holder, unlike `window.postMessage`, which every listener on the window sees.
 - The content script never listens to `window` messages, so page scripts cannot inject into the relay.
@@ -36,18 +37,23 @@ reply    {cid, type: "result", body}
          {cid, type: "error", error: {name, message}}
 ```
 
-`cid` is a positive safe integer chosen by the polyfill, unique per channel. At most 64 calls may be in flight per channel (`MAX_CALLS_IN_FLIGHT`, enforced by both the content script and the background); excess calls fail with `InvalidStateError`. The content script validates the request fully, forwards it unchanged on its `runtime.Port` (name `"webserial"`), and resends in-flight calls (at most twice) if the background worker is torn down and the port disconnects. The background validates again, answers `info` itself, and forwards everything else as a native request.
+`cid` is a positive safe integer chosen by the polyfill, unique per channel. The content script rejects the first `serial.requestPort` call for each `request` id with `SecurityError` unless the page has transient user activation (spec); later calls with the same id are re-polls and pass. At most 64 calls may be in flight per channel (`MAX_CALLS_IN_FLIGHT`, enforced by both the content script and the background); excess calls fail with `InvalidStateError`. The content script validates the request fully, forwards it unchanged on its `runtime.Port` (name `"webserial"`), and resends in-flight calls (at most twice) if the background worker is torn down and the port disconnects. The background validates again, checks access (below), answers `info` itself, and forwards everything else as a native request.
+
+Access, checked by the background on every call from browser-asserted metadata only:
+
+- Frames: a frame whose origin differs from its tab's top-level origin (`sender.tab.url`) gets `SecurityError`. The spec's permissions policy defaults to `'self'`; the background cannot see an embedder's `allow="serial"`, so cross-origin frames are refused outright (ADR 0009). A sub-frame whose top-level URL is unknown is refused too.
+- Secure contexts: potentially trustworthy origins pass. Plain-HTTP origins pass only if listed by the app's `config` (cached for 10 s). The app enforces the same rule on every request; the background's copy only spares a round trip.
 
 ## Native envelope (background ↔ appex ↔ app)
 
 ```
-request  {v: 1, id, type, origin, body}      origin omitted for hello only
-reply    {v: 1, id, type: "result", body}
-         {v: 1, id, type: "error", error: {name, message}}
+request  {v: 2, id, type, origin, body}      origin omitted for hello and config only
+reply    {v: 2, id, type: "result", body}
+         {v: 2, id, type: "error", error: {name, message}}
 ```
 
 - `id`: positive safe integer, fresh for every send, including resends. A reply whose `id` is unknown (it belongs to an attempt that already timed out) is dropped.
-- `origin`: serialized `http(s)` origin, as `URL.origin` produces it. The background and the app each reject origins that are not potentially trustworthy with `SecurityError` (ADR 0002; insecure-origin exceptions arrive with M3).
+- `origin`: serialized `http(s)` origin, as `URL.origin` produces it. The background and the app each reject origins that are not potentially trustworthy, and not excepted by the user in the app, with `SecurityError` (ADR 0002).
 - JSON on the native leg and over XPC is written without escaping `/`, which would otherwise grow base64 by up to 2x. Error messages are capped at 500 characters by the app.
 - A request the app cannot parse gets a `DataError` reply carrying its `id` if the `id` was readable, else `id: 0`, which the extension drops (the request then times out).
 
@@ -57,13 +63,34 @@ reply    {v: 1, id, type: "result", body}
 | --- | --- | --- | --- |
 | `info` | call | `{}` | `{maxChunkBytes, maxWaitMs}` (from the background's hello) |
 | `hello` | native | `{maxChunkBytes}` (extension ceiling) | `{maxChunkBytes, maxWaitMs}` |
+| `config` | native | `{}` | `{insecureOrigins: [origin]}` |
 | `echo` | both | `{data}` | `{data}` (same bytes) |
 | `loopback.open` | both | `{stream}` | `{credit}` |
 | `stream.write` | both | `{stream, offset, data, waitMs}` | `{offset, credit}` |
 | `stream.read` | both | `{stream, offset, maxBytes, waitMs}` | `{offset, data}` |
 | `stream.close` | both | `{stream}` | `{}` |
+| `serial.requestPort` | both | `{request, filters: [{usbVendorId, usbProductId?}], waitMs}` | `{status: "pending"}` or `{status: "granted", port, info}` |
+| `serial.getPorts` | both | `{}` | `{ports: [{port, info}]}` |
+| `port.forget` | both | `{port}` | `{}` |
+| `port.open` | both | `{port, stream, baudRate, dataBits, stopBits, parity, flowControl}` | `{credit}` |
+| `port.close` | both | `{port}` | `{}` |
+| `port.setSignals` | both | `{port, dataTerminalReady?, requestToSend?, break?}` (at least one) | `{}` |
+| `port.getSignals` | both | `{port}` | `{dataCarrierDetect, clearToSend, ringIndicator, dataSetReady}` |
+
+`info` is `{usbVendorId, usbProductId}` for USB ports and `{}` otherwise (spec `SerialPortInfo`). `config` is the background's own request (no `origin`) and cannot be called from a page.
 
 `stream` is 32 lowercase hex characters (128 random bits) chosen by the page-side polyfill, so `open` is idempotent; the app scopes it to `origin`, so another origin naming the same id sees no stream (same-origin documents share a namespace, as they share a principal). `loopback.open` creates a stream whose written bytes come back on read: the M1 test fixture for flow control, which M2/M4 reuse for serial ports. `stream.close` on an unknown stream succeeds (idempotent).
+
+## Ports and grants
+
+The full model is in ADR 0009.
+
+- **Handles.** `port` is 32 lowercase hex characters chosen by the app at random when it creates a grant: one handle per (origin, device). It is not derived from the device, so two origins holding the same device cannot correlate their handles. Re-granting a device an origin already holds returns the same handle. A handle another origin holds is `NotFoundError` (`port.open`) or `InvalidStateError` (other calls) as if it did not exist; `port.forget` of a foreign or unknown handle succeeds and does nothing.
+- **requestPort.** `request` is 32 hex characters picked by the polyfill per `requestPort()` call. The first request opens the native chooser (ADR 0009); like a read, it is held up to `min(waitMs, maxWaitMs)` and answered `{status: "pending"}` until the user decides, and the polyfill re-polls with the same `request` (re-polls and resends attach to the same chooser; a finished request keeps its answer for 60 s). Dismissing the chooser is `NotFoundError` ("No port selected by the user."). One pending chooser per origin: another `request` from the same origin meanwhile is `InvalidStateError`; other origins' choosers queue. A chooser nobody has re-polled for 45 s is closed (the page went away). Filters are matched natively before anything is shown; malformed filters (`{}`, `usbProductId` without `usbVendorId`) are `DataError` here, since the polyfill raises the spec's `TypeError` first.
+- **getPorts** lists the origin's grants whose device is plugged in (spec "available" ports), nothing else.
+- **open/close.** `port.open` opens the device exclusively with the given options (all explicit; the polyfill applies spec defaults) behind the stream id `stream`: `stream.write` sends to the device, `stream.read` returns what it received, with the offset rules below. A resend of a successful open with the same `stream` succeeds again; any other second open is `InvalidStateError`. An unplugged device or an OS failure is `NetworkError`. `port.close` is idempotent; `stream.close` on a port's stream is `InvalidStateError`. Writes are accepted up to a 64 KiB window of bytes not yet in the kernel (`credit`); a device write failure is reported by the next write.
+- **Revocation.** Revoking a grant (management UI, `port.forget`, removing an insecure-origin exception, session end) closes its port before the revocation reports back; held requests on it fail with `NetworkError` and later ones find no port. Every request also re-checks its grant.
+- **M4 gaps.** Non-fatal receive errors (`BreakError`, `FramingError`, `ParityError`, `BufferOverrunError`) are replied once at their position; a lost reply loses the error. M4 makes them resend-safe alongside the polyfill's stream semantics.
 
 ## Negotiation
 
@@ -79,7 +106,7 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 - **Read** (`stream.read`): `offset` is the first byte the reader has not consumed; it acknowledges and releases everything before it. `maxBytes` is the reader's credit. The reply carries the bytes from `offset`, at most `min(maxBytes, maxChunkBytes)`. A lost reply is recovered by re-reading from the same offset. A read behind an earlier acknowledgement (a stale, superseded pull) gets an empty reply.
 - **Holds**: a read with no data, or a write with no credit (including an empty write, which asks for credit), is held until it can make progress or `min(waitMs, maxWaitMs)` elapses, then answered (empty data, or the unchanged cursor). A newer held request on the same stream and direction releases the older one. The background's per-attempt timeout adds `waitMs` to the base timeout, so a hold is never mistaken for a loss.
 - **Adaptive chunking**: senders keep one request in flight per direction and coalesce everything queued meanwhile into the next message, up to `min(maxChunkBytes, credit)`. Under light load a message carries a few bytes and leaves at once; under heavy load messages grow toward the limit, and the message rate stays bounded by round trips and pacing rather than by the data rate.
-- Idle streams (no request for 5 minutes) are closed by the app. Limits: 16 streams per origin, 64 in total.
+- Idle streams (no request for 5 minutes) are closed by the app, closing their port. Limits: 16 streams per origin, 64 in total (loopback and port streams together).
 
 ## Reliability and pacing
 
@@ -92,6 +119,13 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 
 `error.name` is one of the Web Serial `DOMException` names (`SecurityError`, `NotFoundError`, `InvalidStateError`, `NetworkError`, `NotSupportedError`, `NotAllowedError`, `AbortError`, `BufferOverrunError`, `BreakError`, `FramingError`, `ParityError`, `UnknownError`) or a bridge-level `DataError` (schema violation) / `TimeoutError` (polyfill deadline). M4 maps them to `DOMException`s 1:1.
 
+## Dev hooks
+
+Built only with `WEBSERIAL_DEV=1` (`make install` passes it to both the extension and the app); release builds contain neither.
+
+- Page: `window.__webserialDev` on every page the polyfill serves, with `call(type, body)` for raw bridge calls and the M1 measurement helpers.
+- App: the chooser can be answered unattended for end-to-end tests. `defaults write io.burns.WebSerial WSDevChooserAutoSelect <value>` where `<value>` is a device path (`/dev/cu.usbserial-0001`), `first`, or `cancel`; `defaults write io.burns.WebSerial WSDevChooserRemember -bool true` makes the grant persistent. The chooser still appears and the hook acts like a user after the input guard. `defaults delete io.burns.WebSerial WSDevChooserAutoSelect` turns it off. Any process running as the user can write these defaults, which is why the hook exists only in dev builds.
+
 ## Not yet covered
 
-Control-channel coverage (everything RFC 2217 can express: baud, data bits, parity, stop bits, flow control, DTR/RTS, break, modem line state), port enumeration via the chooser, and grant lifecycle arrive with M2-M4 as new types under the same envelope.
+Drain/flush, connect/disconnect events, and the rest of the control channel's polish arrive with M4 as new types under the same envelope.

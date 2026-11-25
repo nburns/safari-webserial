@@ -15,7 +15,8 @@ connection.resume()
 
 let done = DispatchSemaphore(value: 0)
 nonisolated(unsafe) var status: Int32 = 3
-let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+// @Sendable: libxpc calls this off the main queue; top-level closures are otherwise main-actor-isolated.
+let proxy = connection.remoteObjectProxyWithErrorHandler { @Sendable error in
     print("refused: \((error as NSError).domain) \((error as NSError).code)")
     status = 2
     done.signal()
