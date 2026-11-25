@@ -41,7 +41,24 @@ func bytes(_ body: [String: Any]?) -> [UInt8] {
     @Test func acceptsWellFormedWrite() {
         let parsed = try? Envelope.parse(request("stream.write", write)).get()
         #expect(parsed == Envelope(id: 1, request: .streamWrite(
-            origin: origin, stream: StreamID(raw: streamA), offset: 0, data: Data([0, 1, 2]), waitMs: 0)))
+            origin: origin, stream: StreamID(raw: streamA), offset: 0, data: Data([0, 1, 2]), waitMs: 0, read: nil)))
+    }
+
+    @Test func acceptsWriteWithRead() {
+        var body = write
+        body["read"] = ["offset": 5, "maxBytes": 64, "errorsSeen": 1]
+        let parsed = try? Envelope.parse(request("stream.write", body)).get()
+        #expect(parsed == Envelope(id: 1, request: .streamWrite(
+            origin: origin, stream: StreamID(raw: streamA), offset: 0, data: Data([0, 1, 2]), waitMs: 0,
+            read: ReadRequest(offset: 5, maxBytes: 64, errorsSeen: 1))))
+    }
+
+    @Test func rejectsMalformedRead() {
+        for read: [String: Any] in [["offset": 0], ["offset": 0, "maxBytes": 0], ["offset": 0, "maxBytes": 1, "x": 1]] {
+            var body = write
+            body["read"] = read
+            #expect((try? Envelope.parse(request("stream.write", body)).get()) == nil)
+        }
     }
 
     @Test(arguments: [

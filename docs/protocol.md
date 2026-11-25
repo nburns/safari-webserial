@@ -1,6 +1,6 @@
 # Bridge protocol
 
-Version 4 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
+Version 5 (pre-alpha, unstable). Defined in `extension/src/protocol` (TypeScript) and mirrored by `app/SerialCore/Sources/Bridge` (Swift). Any wire change bumps `PROTOCOL_VERSION` / `BridgeProtocol.version` and updates this document.
 
 ```
 page world (polyfill)  ──MessagePort──  content script  ──runtime.Port──  background
@@ -68,7 +68,7 @@ reply    {v: 3, id, type: "result", body}
 | `config` | native | `{}` | `{insecureOrigins: [origin]}` |
 | `echo` | both | `{data}` | `{data}` (same bytes) |
 | `loopback.open` | both | `{stream}` | `{credit}` |
-| `stream.write` | both | `{stream, offset, data, waitMs}` | `{offset, credit}` |
+| `stream.write` | both | `{stream, offset, data, waitMs, read?: {offset, maxBytes, errorsSeen?}}` | `{offset, credit, read?: <stream.read result>, readError?: {name, message}}` |
 | `stream.read` | both | `{stream, offset, maxBytes, waitMs, errorsSeen?}` | `{offset, data, receiveError?: {name, message, index}}` |
 | `stream.close` | both | `{stream}` | `{}` |
 | `serial.requestPort` | both | `{request, filters: [{usbVendorId, usbProductId?}], waitMs}` | `{status: "pending"}` or `{status: "granted", port, info}` |
@@ -135,6 +135,7 @@ Both directions use absolute byte offsets, which make every resend idempotent ev
 
 - **Write** (`stream.write`): `data` holds the bytes starting at `offset`. The app accepts the part it has not seen (bytes before its write cursor are duplicates and are skipped), up to its free space, and replies with its new write cursor (`offset`) and remaining `credit` in bytes. A write that starts past the cursor is `InvalidStateError`. The sender keeps unacknowledged bytes and resends from the acknowledged offset.
 - **Read** (`stream.read`): `offset` is the first byte the reader has not consumed; it acknowledges and releases everything before it. `maxBytes` is the reader's credit. The reply carries the bytes from `offset`, at most `min(maxBytes, maxChunkBytes)`, and stops early at an unacknowledged receive mark (above). A lost reply is recovered by re-reading from the same offset. A read behind an earlier acknowledgement (a stale, superseded pull) gets an empty reply.
+- **Write with read**: a `stream.write` may carry a `read` (the `stream.read` fields minus `stream` and `waitMs`). The app does the write first, without holding it, and then the read, held for `waitMs`; the reply carries the read's result as `read`. If the write part fails the whole call fails as usual; if only the read part fails, the write's `offset`/`credit` still come back and the read's error is `readError`, so the sender never resends bytes the app already took. A command/response exchange (write a command, wait for its answer) then costs one message instead of two, which matters under the pacing below. The attached read is a read like any other: it releases an older held read and is released by a newer one.
 - **Holds**: a read with no data, or a write with no credit (including an empty write, which asks for credit), is held until it can make progress or `min(waitMs, maxWaitMs)` elapses, then answered (empty data, or the unchanged cursor). A newer held request on the same stream and direction releases the older one. The background's per-attempt timeout adds `waitMs` to the base timeout, so a hold is never mistaken for a loss.
 - **Adaptive chunking**: senders keep one request in flight per direction and coalesce everything queued meanwhile into the next message, up to `min(maxChunkBytes, credit)`. Under light load a message carries a few bytes and leaves at once; under heavy load messages grow toward the limit, and the message rate stays bounded by round trips and pacing rather than by the data rate.
 - Idle streams (no request for 5 minutes) are closed by the app, closing their port. The polyfill sends an empty `stream.write` with `waitMs: 0` every 60 s on an otherwise idle open port. Limits: 16 streams per origin, 64 in total (loopback and port streams together).
@@ -159,4 +160,4 @@ Built only with `WEBSERIAL_DEV=1` (`make install` passes it to both the extensio
 
 ## Page-side model
 
-The polyfill (`extension/src/polyfill/bridge-transport.ts`) keeps one `stream.read` in flight per open port, prefetching up to `max(bufferSize, 64 KiB)` bytes ahead of the page, and coalesces page writes into one `stream.write` in flight, letting writes resolve while at most that many bytes wait. `readable.cancel()` maps to `port.flushInput`, `writable.abort()` to `port.flushOutput`, `writable.close()` to `port.drain`.
+The polyfill (`extension/src/polyfill/bridge-transport.ts`) keeps one read in flight per open port, prefetching up to `max(bufferSize, 64 KiB)` bytes ahead of the page, and coalesces page writes into one `stream.write` in flight, letting writes resolve while at most that many bytes wait. Each write that sends bytes carries the port's read (held 150 ms, so the next write is never kept waiting long); while it is in flight no plain `stream.read` is sent, and after it returns the next plain read waits 25 ms for another write to carry it. Replies from a plain read and a write's read can overlap (both start at the reader's offset); only bytes past what the page already holds are new. `readable.cancel()` maps to `port.flushInput`, `writable.abort()` to `port.flushOutput`, `writable.close()` to `port.drain`.

@@ -681,6 +681,62 @@ extension SerialPort {
         _ = await h.send("port.close", ["port": port])
     }
 
+    @Test func writeWithReadCarriesTheResponse() async throws {
+        guard PTYPair.isAvailable else { return }
+        let pty = try PTYPair()
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
+        let port = try #require(granted(await h.requestPort()))
+        #expect(await h.open(port).errorName == nil)
+        let far = try await peer(pty.second)
+        defer { Task { await far.close() } }
+
+        // The device answers a command: one message writes it and comes back with the answer.
+        let responder = Task {
+            let command = try await far.readAll(2)
+            try await far.write(Data(command.reversed()))
+        }
+        let reply = await h.send("stream.write", [
+            "stream": hexID("e"), "offset": 0, "data": b64([1, 2]), "waitMs": 2000,
+            "read": ["offset": 0, "maxBytes": 64],
+        ])
+        try await responder.value
+        #expect(reply.body?["offset"] as? Int == 2)
+        let read = try #require(reply.body?["read"] as? [String: Any])
+        #expect(read["offset"] as? Int == 0)
+        #expect(bytes(read) == [2, 1])
+        #expect(reply.body?["readError"] == nil)
+
+        // Nothing arrives: the write part still lands and the read part ends empty at the hold.
+        let quiet = await h.send("stream.write", [
+            "stream": hexID("e"), "offset": 2, "data": b64([3]), "waitMs": 50, "read": ["offset": 2, "maxBytes": 64],
+        ])
+        #expect(quiet.body?["offset"] as? Int == 3)
+        #expect(bytes(try #require(quiet.body?["read"] as? [String: Any])) == [])
+        #expect(Array(try await far.readAll(1)) == [3])
+        _ = await h.send("port.close", ["port": port])
+    }
+
+    @Test func aReadGathersAReplyThatArrivesInPieces() async throws {
+        guard PTYPair.isAvailable else { return }
+        let pty = try PTYPair()
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
+        let port = try #require(granted(await h.requestPort()))
+        #expect(await h.open(port).errorName == nil)
+        let far = try await peer(pty.second)
+        defer { Task { await far.close() } }
+
+        let sender = Task {
+            try await Task.sleep(for: .milliseconds(50))
+            try await far.write(Data([1]))
+            try await Task.sleep(for: .milliseconds(1))
+            try await far.write(Data([2, 3]))
+        }
+        let first = await h.read(waitMs: 2000)
+        try await sender.value
+        #expect(bytes(first.body) == [1, 2, 3])
+        _ = await h.send("port.close", ["port": port])
+    }
+
     @Test func flushOutputMakesHeldAndResentWritesDuplicates() async throws {
         guard PTYPair.isAvailable else { return }
         let pty = try PTYPair()

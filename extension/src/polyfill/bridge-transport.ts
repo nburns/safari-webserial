@@ -38,6 +38,25 @@ export const MIN_STAGING_BYTES = 64 * 1024;
 /** An idle open port still sends something this often, so the app does not close it as abandoned. */
 export const KEEPALIVE_MS = 60_000;
 
+/**
+ * How long a write's attached read waits for the device's answer. Short, because the next write waits behind
+ * it; writes are ~100 ms apart under ADR 0006's budget anyway, and a later answer arrives by a plain read.
+ */
+export const RIDER_WAIT_MS = 150;
+
+/**
+ * After a write's read returns, how long the next plain read waits for another write to ride on. A
+ * command/response peer writes again within a few ms, which keeps such exchanges at one message each.
+ */
+export const RIDER_GRACE_MS = 25;
+
+interface ReadAsk {
+  offset: number;
+  maxBytes: number;
+  errorsSeen: number;
+  generation: number;
+}
+
 function randomHex(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -212,6 +231,8 @@ class BridgeConnection implements PortConnection {
   private rxGeneration = 0;
   private rxPumping = false;
   private rxFlushing = false;
+  /** Settles when the read attached to an in-flight write is answered; null when none is. */
+  private rider: Promise<void> | null = null;
   private readonly rxChanged = new Signal();
 
   // Transmit side: bytes the page wrote that the app has not accepted yet.
@@ -248,49 +269,77 @@ class BridgeConnection implements PortConnection {
 
   // Receive.
 
+  private readWanted(): boolean {
+    return !this.closed && !this.rxFlushing && this.rxError === null && this.rxSize < this.staging;
+  }
+
+  private nextRead(): ReadAsk {
+    return {
+      offset: this.rxOffset,
+      maxBytes: chunkLimit(this.negotiated.maxChunkBytes, this.staging - this.rxSize),
+      errorsSeen: this.errorsSeen,
+      generation: this.rxGeneration,
+    };
+  }
+
   private async rxPump(): Promise<void> {
     if (this.rxPumping) return;
     this.rxPumping = true;
     try {
-      while (!this.closed && !this.rxFlushing && this.rxError === null && this.rxSize < this.staging) {
-        const generation = this.rxGeneration;
-        const offset = this.rxOffset;
-        const maxBytes = chunkLimit(this.negotiated.maxChunkBytes, this.staging - this.rxSize);
+      while (this.readWanted()) {
+        if (this.rider !== null) {
+          // A plain read now would cut the write's read short (the app keeps only the newest read waiting).
+          await this.rider;
+          await new Promise((resolve) => setTimeout(resolve, RIDER_GRACE_MS));
+          continue;
+        }
+        const ask = this.nextRead();
         let result: CallResult<"stream.read">;
         try {
           result = await this.call("stream.read", {
             stream: this.stream,
-            offset,
-            maxBytes,
+            offset: ask.offset,
+            maxBytes: ask.maxBytes,
             waitMs: this.negotiated.maxWaitMs,
-            errorsSeen: this.errorsSeen,
+            errorsSeen: ask.errorsSeen,
           });
         } catch (err) {
-          if (this.closed || generation !== this.rxGeneration) continue;
-          this.rxError = asBridgeError(err);
-          this.rxChanged.wake();
-          return;
+          this.readFailed(ask, asBridgeError(err));
+          continue;
         }
-        if (this.closed || generation !== this.rxGeneration) continue;
-        const bytes = decodeBase64(result.data);
-        if (result.offset !== offset || bytes.length > maxBytes) {
-          this.rxError = new BridgeError("NetworkError", `read reply at ${result.offset}+${bytes.length}, asked ${offset}+${maxBytes}`);
-        } else {
-          if (bytes.length > 0) {
-            this.rxChunks.push(bytes);
-            this.rxSize += bytes.length;
-            this.rxOffset += bytes.length;
-          }
-          if (result.receiveError !== undefined) {
-            this.errorsSeen = result.receiveError.index;
-            this.rxError = new BridgeError(result.receiveError.name, result.receiveError.message);
-          }
-        }
-        this.rxChanged.wake();
+        this.readDone(ask, result);
       }
     } finally {
       this.rxPumping = false;
     }
+  }
+
+  /** Takes a read reply. Two reads can be answered from the same offset (a plain one and a write's), so
+   * only bytes past what is already held are new; the app keeps unacknowledged bytes, so they agree. */
+  private readDone(ask: ReadAsk, result: CallResult<"stream.read">): void {
+    if (this.closed || ask.generation !== this.rxGeneration || this.rxError !== null) return;
+    const bytes = decodeBase64(result.data);
+    if (result.offset !== ask.offset || bytes.length > ask.maxBytes || ask.offset > this.rxOffset) {
+      this.rxError = new BridgeError("NetworkError", `read reply at ${result.offset}+${bytes.length}, asked ${ask.offset}+${ask.maxBytes}`);
+    } else {
+      const fresh = bytes.subarray(Math.min(bytes.length, this.rxOffset - ask.offset));
+      if (fresh.length > 0) {
+        this.rxChunks.push(fresh);
+        this.rxSize += fresh.length;
+        this.rxOffset += fresh.length;
+      }
+      if (result.receiveError !== undefined && result.receiveError.index > this.errorsSeen) {
+        this.errorsSeen = result.receiveError.index;
+        this.rxError = new BridgeError(result.receiveError.name, result.receiveError.message);
+      }
+    }
+    this.rxChanged.wake();
+  }
+
+  private readFailed(ask: ReadAsk, error: BridgeError): void {
+    if (this.closed || ask.generation !== this.rxGeneration || this.rxError !== null) return;
+    this.rxError = error;
+    this.rxChanged.wake();
   }
 
   private take(max: number): Uint8Array {
@@ -370,14 +419,33 @@ class BridgeConnection implements PortConnection {
         // With no credit this is an empty write, which the app holds until it has room.
         const chunk = out.peek(chunkLimit(this.negotiated.maxChunkBytes, this.credit));
         const sentAt = out.ackedOffset;
+        // The device's answer to these bytes can come back on this message: one message per exchange.
+        const ask = chunk.length > 0 && this.readWanted() ? this.nextRead() : null;
         let result: CallResult<"stream.write">;
-        try {
-          result = await this.call("stream.write", {
-            stream: this.stream,
-            offset: sentAt,
-            data: encodeBase64(chunk),
-            waitMs: this.negotiated.maxWaitMs,
+        const sending = this.call("stream.write", {
+          stream: this.stream,
+          offset: sentAt,
+          data: encodeBase64(chunk),
+          ...(ask === null
+            ? { waitMs: this.negotiated.maxWaitMs }
+            : { waitMs: RIDER_WAIT_MS, read: { offset: ask.offset, maxBytes: ask.maxBytes, errorsSeen: ask.errorsSeen } }),
+        });
+        if (ask !== null) {
+          const rider = sending.then(
+            () => undefined,
+            () => undefined,
+          );
+          this.rider = rider;
+          void rider.then(() => {
+            if (this.rider === rider) this.rider = null;
           });
+        }
+        try {
+          result = await sending;
+          if (ask !== null) {
+            if (result.read !== undefined) this.readDone(ask, result.read);
+            else if (result.readError !== undefined) this.readFailed(ask, new BridgeError(result.readError.name, result.readError.message));
+          }
         } catch (err) {
           if (this.closed || generation !== this.txGeneration) continue;
           this.txFailure = asBridgeError(err);

@@ -29,6 +29,9 @@ class FakeApp implements Caller {
   tx: number[] = [];
   txCursor = 0;
   credit = 1 << 16;
+  /** Called with each run of bytes the device is sent, like firmware answering commands. */
+  device: ((bytes: number[]) => void) | null = null;
+  private readSeq = 0;
   grants = new Map<string, Grant>();
   private waiters = new Set<() => void>();
 
@@ -71,6 +74,31 @@ class FakeApp implements Caller {
     return (await this.handle(type, body as never)) as CallResult<T>;
   }
 
+  private async read(b: CallBody<"stream.read">): Promise<CallResult<"stream.read">> {
+    this.marksAcked = Math.max(this.marksAcked, b.errorsSeen ?? 0);
+    // Like the app, only the newest read waits: a newer one ends an older one's hold.
+    const seq = ++this.readSeq;
+    this.changed();
+    for (let attempt = 0; ; attempt++) {
+      const mark = this.marks.find((m) => m.index > this.marksAcked);
+      const end = mark === undefined ? this.rx.length : Math.min(this.rx.length, mark.offset);
+      if (b.offset < end) {
+        const data = this.rx.slice(b.offset, Math.min(end, b.offset + b.maxBytes));
+        return { offset: b.offset, data: encodeBase64(Uint8Array.from(data)) };
+      }
+      if (mark !== undefined && b.offset === mark.offset) {
+        return {
+          offset: b.offset,
+          data: "",
+          receiveError: { name: mark.name, message: mark.name, index: mark.index },
+        };
+      }
+      if (attempt > 0 || seq !== this.readSeq) return { offset: b.offset, data: "" };
+      await this.hold(Math.min(b.waitMs, MAX_WAIT_MS));
+      if (seq !== this.readSeq) attempt = 1;
+    }
+  }
+
   private async handle(type: CallType, body: never): Promise<unknown> {
     switch (type) {
       case "info":
@@ -79,27 +107,8 @@ class FakeApp implements Caller {
         return { credit: this.credit };
       case "port.close":
         return {};
-      case "stream.read": {
-        const b = body as CallBody<"stream.read">;
-        this.marksAcked = Math.max(this.marksAcked, b.errorsSeen ?? 0);
-        for (let attempt = 0; ; attempt++) {
-          const mark = this.marks.find((m) => m.index > this.marksAcked);
-          const end = mark === undefined ? this.rx.length : Math.min(this.rx.length, mark.offset);
-          if (b.offset < end) {
-            const data = this.rx.slice(b.offset, Math.min(end, b.offset + b.maxBytes));
-            return { offset: b.offset, data: encodeBase64(Uint8Array.from(data)) };
-          }
-          if (mark !== undefined && b.offset === mark.offset) {
-            return {
-              offset: b.offset,
-              data: "",
-              receiveError: { name: mark.name, message: mark.name, index: mark.index },
-            };
-          }
-          if (attempt > 0) return { offset: b.offset, data: "" };
-          await this.hold(Math.min(b.waitMs, MAX_WAIT_MS));
-        }
-      }
+      case "stream.read":
+        return this.read(body as CallBody<"stream.read">);
       case "stream.write": {
         const b = body as CallBody<"stream.write">;
         const data = decodeBase64(b.data);
@@ -107,7 +116,10 @@ class FakeApp implements Caller {
         const fresh = data.subarray(this.txCursor - b.offset, this.txCursor - b.offset + this.credit);
         this.tx.push(...fresh);
         this.txCursor += fresh.length;
-        return { offset: this.txCursor, credit: this.credit };
+        if (fresh.length > 0) this.device?.([...fresh]);
+        const written = { offset: this.txCursor, credit: this.credit };
+        if (b.read === undefined) return written;
+        return { ...written, read: await this.read({ stream: b.stream, ...b.read, waitMs: b.waitMs }) };
       }
       case "port.drain":
         return { drained: true };
@@ -197,6 +209,30 @@ describe("BridgeTransport", () => {
     const writes = app.calls.filter((c) => c.type === "stream.write").length;
     expect(writes).toBeLessThan(50);
     expect(app.calls.some((c) => c.type === "port.drain")).toBe(true);
+    await port.close();
+  });
+
+  it("brings a command's answer back on the write: one message per exchange", async () => {
+    const app = new FakeApp();
+    // Firmware that answers each command with its bytes reversed, after the write reaches it.
+    app.device = (bytes) => setTimeout(() => app.receive([...bytes].reverse()), 0);
+    const { port } = await openPort(app);
+    const writer = (port.writable as WritableStream<Uint8Array>).getWriter();
+    const reader = (port.readable as ReadableStream<Uint8Array>).getReader();
+    await new Promise((r) => setTimeout(r, 5));
+    const before = app.calls.length;
+    const rounds = 20;
+    for (let i = 0; i < rounds; i++) {
+      await writer.write(Uint8Array.from([i, 0xaa]));
+      expect(await readAll(reader, 2)).toEqual([0xaa, i]);
+    }
+    const calls = app.calls.slice(before);
+    const riders = calls.filter((c) => c.type === "stream.write" && (c.body as { read?: unknown }).read !== undefined);
+    expect(riders.length).toBe(rounds);
+    expect(calls.filter((c) => c.type === "stream.read").length).toBeLessThanOrEqual(1);
+    expect(app.tx.length).toBe(rounds * 2);
+    reader.releaseLock();
+    writer.releaseLock();
     await port.close();
   });
 

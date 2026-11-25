@@ -3,7 +3,7 @@ import SerialCore
 
 /// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 4
+    public static let version = 5
     /// Most ports one serial.watch may list as known.
     public static let maxKnownPorts = 256
     /// Most filters one requestPort may carry; far more than any real page needs.
@@ -101,7 +101,7 @@ public enum Request: Equatable, Sendable {
              .chooserSelect, .chooserCancel:
             nil
         case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
-        case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _, _): origin
+        case let .streamWrite(origin, _, _, _, _, _), let .streamRead(origin, _, _, _, _, _): origin
         case let .requestPort(origin, _, _, _), let .getPorts(origin), let .forget(origin, _): origin
         case let .portOpen(origin, _, _, _), let .portClose(origin, _): origin
         case let .portSetSignals(origin, _, _), let .portGetSignals(origin, _): origin
@@ -114,7 +114,8 @@ public enum Request: Equatable, Sendable {
     case config
     case echo(origin: String, data: Data)
     case loopbackOpen(origin: String, stream: StreamID)
-    case streamWrite(origin: String, stream: StreamID, offset: Int, data: Data, waitMs: Int)
+    /// `read`: a read riding on this write (docs/protocol.md, "Write with read"); `waitMs` then holds the read.
+    case streamWrite(origin: String, stream: StreamID, offset: Int, data: Data, waitMs: Int, read: ReadRequest?)
     /// `errorsSeen`: how many receive errors the reader has consumed (docs/protocol.md, "Receive errors").
     case streamRead(origin: String, stream: StreamID, offset: Int, maxBytes: Int, waitMs: Int, errorsSeen: Int)
     case streamClose(origin: String, stream: StreamID)
@@ -147,6 +148,19 @@ public enum Request: Equatable, Sendable {
 }
 
 /// What serial.watch tracks per granted port: device present, and how often it has come back.
+/// The read half of a write-with-read: the same fields as `stream.read` minus the stream and hold.
+public struct ReadRequest: Hashable, Sendable {
+    public let offset: Int
+    public let maxBytes: Int
+    public let errorsSeen: Int
+
+    public init(offset: Int, maxBytes: Int, errorsSeen: Int) {
+        self.offset = offset
+        self.maxBytes = maxBytes
+        self.errorsSeen = errorsSeen
+    }
+}
+
 public struct WatchedState: Hashable, Sendable {
     public let epoch: Int
     public let connected: Bool
@@ -216,7 +230,8 @@ extension Envelope {
             request = .streamWrite(
                 origin: origin, stream: try stream(&b), offset: try b.integer("offset", min: 0, max: maxID),
                 data: try b.base64("data", maxBytes: BridgeProtocol.maxDataBytes),
-                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
+                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs),
+                read: b.has("read") ? try readRequest(b.object("read")) : nil)
         case "stream.read":
             request = .streamRead(
                 origin: origin, stream: try stream(&b), offset: try b.integer("offset", min: 0, max: maxID),
@@ -304,6 +319,16 @@ extension Envelope {
 
     private static func port(_ b: inout Fields) throws(ProtocolViolation) -> PortID {
         PortID(raw: try b.string("port", maxLength: 32, matching: hexIDPattern))
+    }
+
+    private static func readRequest(_ f: Fields) throws(ProtocolViolation) -> ReadRequest {
+        var f = f
+        let read = ReadRequest(
+            offset: try f.integer("offset", min: 0, max: maxID),
+            maxBytes: try f.integer("maxBytes", min: 1, max: BridgeProtocol.maxDataBytes),
+            errorsSeen: try f.optionalInteger("errorsSeen", min: 0, max: maxID) ?? 0)
+        try f.finish()
+        return read
     }
 
     private static func knownPort(_ f: inout Fields) throws(ProtocolViolation) -> (PortID, WatchedState) {

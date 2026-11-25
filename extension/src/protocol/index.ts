@@ -18,7 +18,7 @@ import {
 export { SchemaError } from "./schema";
 
 // Bump on any wire change; docs/protocol.md is the spec.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 // Largest payload the extension side will put in one message, before base64: half the largest native reply
 // Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
@@ -120,23 +120,27 @@ function schema<Req, Res>(request: Check<Req>, result: Check<Res>): Schema<Req, 
   return { request, result };
 }
 
+// errorsSeen: index of the last receive error the reader consumed (docs/protocol.md, "Receive errors").
+const readRequest = object({ offset, maxBytes: integer(1, MAX_DATA_BYTES), errorsSeen: optional(integer(0, MAX_ID)) });
+const readResult = object({
+  offset,
+  data,
+  receiveError: optional(
+    object({ name: oneOf(RECEIVE_ERROR_NAMES), message: string(/^[^]*$/, 1000), index: integer(1, MAX_ID) }),
+  ),
+});
+
 const sharedSchemas = {
   echo: schema(object({ data }), object({ data })),
   "loopback.open": schema(object({ stream: streamId }), object({ credit: byteCount })),
+  // read: a read riding on the write (docs/protocol.md, "Write with read"); waitMs then holds the read part.
   "stream.write": schema(
-    object({ stream: streamId, offset, data, waitMs }),
-    object({ offset, credit: byteCount }),
+    object({ stream: streamId, offset, data, waitMs, read: optional(readRequest) }),
+    object({ offset, credit: byteCount, read: optional(readResult), readError: optional(wireError) }),
   ),
-  // errorsSeen: index of the last receive error the reader consumed (docs/protocol.md, "Receive errors").
   "stream.read": schema(
     object({ stream: streamId, offset, maxBytes: integer(1, MAX_DATA_BYTES), waitMs, errorsSeen: optional(integer(0, MAX_ID)) }),
-    object({
-      offset,
-      data,
-      receiveError: optional(
-        object({ name: oneOf(RECEIVE_ERROR_NAMES), message: string(/^[^]*$/, 1000), index: integer(1, MAX_ID) }),
-      ),
-    }),
+    readResult,
   ),
   "stream.close": schema(object({ stream: streamId }), object({})),
 };

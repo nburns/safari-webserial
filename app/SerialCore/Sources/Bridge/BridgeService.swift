@@ -260,12 +260,31 @@ public actor BridgeService {
             return ["data": data.base64EncodedString()]
         case let .loopbackOpen(origin, id):
             return ["credit": try openLoopback(Key(origin: origin, stream: id)).bytes.credit]
-        case let .streamWrite(origin, id, offset, data, waitMs):
+        case let .streamWrite(origin, id, offset, data, waitMs, read):
             let stream = try lookup(Key(origin: origin, stream: id))
-            if let link = stream.serial {
-                return try await serialWrite(stream, link, offset: offset, data: data, waitMs: waitMs)
+            // With a read attached, the write part never holds; the read part does.
+            let writeWait = read == nil ? waitMs : 0
+            var reply = if let link = stream.serial {
+                try await serialWrite(stream, link, offset: offset, data: data, waitMs: writeWait)
+            } else {
+                try await write(stream, offset: offset, data: data, waitMs: writeWait)
             }
-            return try await write(stream, offset: offset, data: data, waitMs: waitMs)
+            if let read {
+                // The write part has happened: its result must reach the page even if the read part fails.
+                do throws(BridgeError) {
+                    reply["read"] = if let link = stream.serial {
+                        try await serialRead(
+                            stream, link, offset: read.offset, maxBytes: read.maxBytes, waitMs: waitMs,
+                            errorsSeen: read.errorsSeen)
+                    } else {
+                        try await self.read(stream, offset: read.offset, maxBytes: read.maxBytes, waitMs: waitMs)
+                    }
+                } catch {
+                    let readError: [String: any Sendable] = ["name": error.name.rawValue, "message": error.message]
+                    reply["readError"] = readError
+                }
+            }
+            return reply
         case let .streamRead(origin, id, offset, maxBytes, waitMs, errorsSeen):
             let stream = try lookup(Key(origin: origin, stream: id))
             if let link = stream.serial {
@@ -724,21 +743,13 @@ public actor BridgeService {
         let limit = min(maxBytes, limits.maxChunkBytes)
         if stream.bytes.available(from: offset) == 0, link.rxMarks.next(after: errorsSeen) == nil {
             let ms = min(waitMs, limits.maxWaitMs)
-            let result: SerialPort.ReadResult
-            do {
-                result = try await link.port.read(maxBytes: min(limit, stream.bytes.credit), timeout: .milliseconds(ms))
-            } catch where error.isNonFatalReceiveError {
-                if stream.closed { throw stream.closeReason }
-                link.rxMarks.add(Self.bridgeError(error), at: stream.bytes.end)
-                result = .noData
-            } catch {
-                if stream.closed { throw stream.closeReason }
-                throw Self.bridgeError(error)
-            }
-            if stream.closed { throw stream.closeReason }
-            if case let .data(bytes) = result {
-                // Appended at the end: a concurrent, superseded read may have advanced it meanwhile.
-                _ = try stream.bytes.write(offset: stream.bytes.end, data: bytes)
+            if try await pull(stream, link, max: limit, timeout: .milliseconds(ms)) {
+                // USB adapters deliver a reply in pieces a few ms apart; gathering them saves the page a
+                // message each, which matters under the bridge's message budget (ADR 0006).
+                let lingerEnd = ContinuousClock.now + Self.readLinger
+                while stream.bytes.available(from: offset) < limit, ContinuousClock.now < lingerEnd,
+                      link.rxMarks.next(after: errorsSeen) == nil,
+                      try await pull(stream, link, max: limit - stream.bytes.available(from: offset), timeout: Self.readQuietGap, lingering: true) {}
             }
         }
         var reply: [String: any Sendable] = ["offset": offset]
@@ -755,6 +766,36 @@ public actor BridgeService {
             reply["data"] = stream.bytes.read(from: offset, max: limit).base64EncodedString()
         }
         return reply
+    }
+
+    static let readQuietGap: Duration = .milliseconds(5)
+    static let readLinger: Duration = .milliseconds(25)
+
+    /// One device read into the stream's buffer; true when bytes arrived. A non-fatal receive error is
+    /// recorded as a mark at its position. A fatal one is thrown, except while `lingering`: the bytes already
+    /// gathered go out first, and the port reports the failure again on the next read.
+    private func pull(
+        _ stream: Stream, _ link: SerialLink, max: Int, timeout: Duration, lingering: Bool = false
+    ) async throws(BridgeError) -> Bool {
+        let count = min(max, stream.bytes.credit)
+        guard count > 0 else { return false }
+        let result: SerialPort.ReadResult
+        do {
+            result = try await link.port.read(maxBytes: count, timeout: timeout)
+        } catch where error.isNonFatalReceiveError {
+            if stream.closed { throw stream.closeReason }
+            link.rxMarks.add(Self.bridgeError(error), at: stream.bytes.end)
+            return false
+        } catch {
+            if stream.closed { throw stream.closeReason }
+            if lingering { return false }
+            throw Self.bridgeError(error)
+        }
+        if stream.closed { throw stream.closeReason }
+        guard case let .data(bytes) = result else { return false }
+        // Appended at the end: a concurrent, superseded read may have advanced it meanwhile.
+        _ = try stream.bytes.write(offset: stream.bytes.end, data: bytes)
+        return true
     }
 
     /// `readable.cancel()`: drops everything received and not yet read, receive errors included. The reply
