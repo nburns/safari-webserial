@@ -35,7 +35,7 @@ Priorities, in order: secure/privacy-preserving, robust, fast.
 
 ## Building
 
-Requires Xcode 16+, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), and Node 20+.
+Requires Xcode 16+, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), Node 20+, and `socat` for the SerialCore PTY tests (`brew install socat`).
 
 ```sh
 make build        # build extension JS, generate the Xcode project, build the app

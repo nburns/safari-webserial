@@ -20,7 +20,7 @@
 - **Background** (`extension/src/background`): MV3 service worker; stateless relay that opens the `connectNative` port on demand and reopens it after the worker is torn down (ADR 0005); attaches browser-asserted origin metadata to every request.
 - **Appex** (`app/Extension`): `SafariWebExtensionHandler`, a thin relay that forwards each native message's JSON unchanged to the main app's XPC service and returns the reply. No serial I/O, no state, no protocol logic (ADR 0001).
 - **Main app** (`app/WebSerial`): chooser UI, grant store, XPC listener (code-signature-validated, ADR 0004), port ownership and arbitration. Protocol validation and request handling live in the UI-free `Bridge` module of the SerialCore package. Registered as a launchd agent (`SMAppService`) that vends the app-group Mach service, so launchd starts it on demand (ADR 0003).
-- **SerialCore** (`app/SerialCore`): SPM package; IOKit enumeration and termios I/O, tested against `socat` PTY pairs without Safari.
+- **SerialCore** (`app/SerialCore`): SPM package; IOKit enumeration, hotplug and device identity, termios I/O with exclusive access, in-band receive errors and bounded buffering (ADR 0008), tested against `socat` PTY pairs without Safari and against real adapters with `scripts/hardware-test.sh`.
 
 ## Flow examples
 

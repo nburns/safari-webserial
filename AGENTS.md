@@ -15,7 +15,7 @@ make clean
 ```
 
 Extension-only: `cd extension && npm run build | test | typecheck | lint`.
-SerialCore-only: `cd app/SerialCore && swift test`.
+SerialCore-only: `cd app/SerialCore && swift test` (needs `socat` for the PTY suite). Real adapter: `scripts/hardware-test.sh /dev/cu.<device> [--loopback] [--esp32] [--replug]`.
 
 ## Hard rules
 
