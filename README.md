@@ -68,7 +68,10 @@ To uninstall:
 - The first request afterwards starts it again, normally in well under a second. If it was stopped very recently, launchd can hold the restart for up to 10 seconds.
 - If WebSerial was turned off in **System Settings → General → Login Items & Extensions**, nothing can start it. Opening the app shows an alert that says so.
 
-**After updating WebSerial, a site behaves like the old version.** Quit Safari completely and reopen it. Safari keeps the extension's scripts it loaded at launch.
+**After updating or moving WebSerial, a site behaves like the old version.**
+- Open WebSerial once from Applications. That re-registers the background service from the new copy.
+- Then quit Safari completely and reopen it. Safari keeps the extension's scripts it loaded at launch.
+- Delete any other copy of WebSerial.app (a disk image, Downloads), so Safari cannot load the extension from it.
 
 ## How it works
 
