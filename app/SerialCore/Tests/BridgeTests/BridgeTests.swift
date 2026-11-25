@@ -2,36 +2,36 @@ import Foundation
 import Testing
 @testable import Bridge
 
-private let origin = "https://example.com"
-private let streamA = String(repeating: "a", count: 32)
+let origin = "https://example.com"
+let streamA = String(repeating: "a", count: 32)
 
-private func json(_ object: [String: Any]) -> Data {
+func json(_ object: [String: Any]) -> Data {
     try! JSONSerialization.data(withJSONObject: object)
 }
 
-private func request(_ type: String, id: Int = 1, origin: String? = origin, _ body: [String: Any]) -> Data {
-    var object: [String: Any] = ["v": 1, "id": id, "type": type, "body": body]
+func request(_ type: String, id: Int = 1, origin: String? = origin, _ body: [String: Any]) -> Data {
+    var object: [String: Any] = ["v": 2, "id": id, "type": type, "body": body]
     if let origin { object["origin"] = origin }
     return json(object)
 }
 
-private struct Decoded {
+struct Decoded {
     let id: Int
     let body: [String: Any]?
     let errorName: String?
 }
 
-private func call(_ service: BridgeService, _ data: Data) async -> Decoded {
+func call(_ service: BridgeService, _ data: Data) async -> Decoded {
     let raw: Data = await service.handle(data)
     let reply = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
-    #expect(reply["v"] as? Int == 1)
+    #expect(reply["v"] as? Int == 2)
     let error = reply["error"] as? [String: Any]
     return Decoded(id: reply["id"] as! Int, body: reply["body"] as? [String: Any], errorName: error?["name"] as? String)
 }
 
-private func b64(_ bytes: [UInt8]) -> String { Data(bytes).base64EncodedString() }
+func b64(_ bytes: [UInt8]) -> String { Data(bytes).base64EncodedString() }
 
-private func bytes(_ body: [String: Any]?) -> [UInt8] {
+func bytes(_ body: [String: Any]?) -> [UInt8] {
     [UInt8](Data(base64Encoded: body?["data"] as? String ?? "")!)
 }
 
@@ -71,9 +71,9 @@ private func bytes(_ body: [String: Any]?) -> [UInt8] {
             request("stream.write", origin: "https://example.com/path", write),
             request("stream.seek", write),
             request("hello", ["maxChunkBytes": 10]),
-            json(["v": 2, "id": 1, "type": "hello", "body": ["maxChunkBytes": 10]]),
-            json(["v": 1, "id": 1, "type": "hello", "body": ["maxChunkBytes": 10], "x": 0]),
-            json(["v": 1, "id": 0, "type": "hello", "body": ["maxChunkBytes": 10]]),
+            json(["v": 1, "id": 1, "type": "hello", "body": ["maxChunkBytes": 10]]),
+            json(["v": 2, "id": 1, "type": "hello", "body": ["maxChunkBytes": 10], "x": 0]),
+            json(["v": 2, "id": 0, "type": "hello", "body": ["maxChunkBytes": 10]]),
             Data("[1,2]".utf8),
             Data("not json".utf8),
         ]
@@ -102,9 +102,9 @@ private func bytes(_ body: [String: Any]?) -> [UInt8] {
 
     @Test func helloNegotiatesTheSmallerCeiling() async {
         let service = BridgeService(limits: limits())
-        let hello = json(["v": 1, "id": 1, "type": "hello", "body": ["maxChunkBytes": 100]])
+        let hello = json(["v": 2, "id": 1, "type": "hello", "body": ["maxChunkBytes": 100]])
         #expect(await call(service, hello).body?["maxChunkBytes"] as? Int == 6)
-        let small = json(["v": 1, "id": 1, "type": "hello", "body": ["maxChunkBytes": 4]])
+        let small = json(["v": 2, "id": 1, "type": "hello", "body": ["maxChunkBytes": 4]])
         #expect(await call(service, small).body?["maxChunkBytes"] as? Int == 4)
     }
 
@@ -224,7 +224,7 @@ private func bytes(_ body: [String: Any]?) -> [UInt8] {
     @Test func maxSizeWorstCaseBase64FitsTheRequestCapAndReplyIsUnescaped() async {
         // 0xFF bytes encode to all-'/' base64, the worst case for JSON slash escaping.
         let payload = Data(repeating: 0xFF, count: BridgeProtocol.maxDataBytes)
-        let object: [String: Any] = ["v": 1, "id": 5, "type": "echo", "origin": origin, "body": ["data": payload.base64EncodedString()]]
+        let object: [String: Any] = ["v": 2, "id": 5, "type": "echo", "origin": origin, "body": ["data": payload.base64EncodedString()]]
         let json = try! JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
         let raw: Data = await BridgeService().handle(json)
         #expect(raw.count < payload.count / 3 * 4 + 1024)

@@ -53,6 +53,50 @@ struct Fields {
         return s
     }
 
+    mutating func optionalInteger(_ key: String, min: Int, max: Int) throws(ProtocolViolation) -> Int? {
+        has(key) ? try integer(key, min: min, max: max) : nil
+    }
+
+    mutating func boolean(_ key: String) throws(ProtocolViolation) -> Bool {
+        let value = try take(key)
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+            throw ProtocolViolation(path: "\(path).\(key)", detail: "expected boolean")
+        }
+        return n.boolValue
+    }
+
+    mutating func optionalBoolean(_ key: String) throws(ProtocolViolation) -> Bool? {
+        has(key) ? try boolean(key) : nil
+    }
+
+    /// One of a fixed set of strings, mapped to a value.
+    mutating func choice<T>(_ key: String, _ options: [String: T]) throws(ProtocolViolation) -> T {
+        let s = try string(key, maxLength: 32)
+        guard let value = options[s] else { throw ProtocolViolation(path: "\(path).\(key)", detail: "unknown value") }
+        return value
+    }
+
+    mutating func integerChoice<T>(_ key: String, _ options: [Int: T]) throws(ProtocolViolation) -> T {
+        let i = try integer(key, min: Int.min, max: Int.max)
+        guard let value = options[i] else { throw ProtocolViolation(path: "\(path).\(key)", detail: "unknown value") }
+        return value
+    }
+
+    /// An array of objects, each read by `element` (which must call `finish()`).
+    mutating func objects<T>(
+        _ key: String, maxCount: Int, _ element: (inout Fields) throws(ProtocolViolation) -> T
+    ) throws(ProtocolViolation) -> [T] {
+        let p = "\(path).\(key)"
+        guard let array = try take(key) as? [Any] else { throw ProtocolViolation(path: p, detail: "expected array") }
+        guard array.count <= maxCount else { throw ProtocolViolation(path: p, detail: "more than \(maxCount) elements") }
+        var out: [T] = []
+        for (i, item) in array.enumerated() {
+            var f = try Fields(item, path: "\(p)[\(i)]")
+            out.append(try element(&f))
+        }
+        return out
+    }
+
     mutating func literal(_ key: String, _ expected: Int) throws(ProtocolViolation) {
         let got = try integer(key, min: Int.min, max: Int.max)
         guard got == expected else { throw ProtocolViolation(path: "\(path).\(key)", detail: "expected \(expected)") }

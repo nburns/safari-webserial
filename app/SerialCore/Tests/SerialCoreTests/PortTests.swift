@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Testing
 @testable import SerialCore
+import TestSupport
 
 private let runningOnCI = ProcessInfo.processInfo.environment["CI"] != nil
 

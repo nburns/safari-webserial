@@ -1,7 +1,12 @@
 import Foundation
+import os
+import SerialCore
+
+private let log = Logger(subsystem: "io.burns.webserial", category: "bridge")
 
 /// The app's end of the bridge: takes one request (JSON bytes relayed by the appex) and produces one reply.
-/// Treats every request as untrusted input. Streams are scoped to the origin that opened them.
+/// Treats every request as untrusted input. Everything is keyed on the browser-asserted origin in the
+/// envelope: streams, pending choosers, grants and open ports (ADR 0009).
 public actor BridgeService {
     public struct Limits: Sendable {
         /// The app's ceiling for one chunk; hello negotiates min(this, the extension's ceiling). A latency
@@ -10,12 +15,37 @@ public actor BridgeService {
         /// Longest the app holds a read (or a write waiting for credit) before replying empty (ADR 0007).
         public var maxWaitMs = 20_000
         public var loopbackCapacity = 1024 * 1024
+        /// Bytes accepted for a serial port and not yet handed to the kernel; the write credit.
+        public var serialWriteWindow = 64 * 1024
         public var maxStreamsPerOrigin = 16
         public var maxStreams = 64
         /// Streams nobody has touched for this long are closed (pages that went away without closing).
         public var idleTimeout: Duration = .seconds(300)
+        /// A chooser whose requestPort nobody has re-polled for this long is closed: the page went away.
+        /// The polyfill re-polls at least every maxWaitMs.
+        public var chooserAbandonAfter: Duration = .seconds(45)
+        /// How long a finished requestPort keeps its answer for resends of the same request.
+        public var chooserResultRetention: Duration = .seconds(60)
 
         public init() {}
+    }
+
+    /// Where grants, devices and the chooser come from. The app passes the real ones.
+    public struct Environment: Sendable {
+        public var grants: GrantStore
+        public var devices: any DeviceSource
+        public var chooser: any PortChooser
+
+        public init(grants: GrantStore, devices: any DeviceSource, chooser: any PortChooser) {
+            self.grants = grants
+            self.devices = devices
+            self.chooser = chooser
+        }
+
+        /// No devices, nothing persisted, every chooser cancelled.
+        public static func inert() -> Environment {
+            Environment(grants: GrantStore(file: nil), devices: StaticDevices(), chooser: CancellingChooser())
+        }
     }
 
     private final class Slot {
@@ -28,16 +58,39 @@ public actor BridgeService {
         }
     }
 
+    /// A serial port open for a page, behind one stream: writes go to the device, reads come from it.
+    private final class SerialLink {
+        let grant: PortID
+        let port: SerialPort
+        let token: UInt64
+        /// Write cursor: offset of the next new byte (docs/protocol.md, "Streams").
+        var txEnd = 0
+        /// Accepted bytes not yet in the kernel.
+        var txInFlight = 0
+        var txFailure: BridgeError?
+        var txTail: Task<Void, Never>?
+
+        init(grant: PortID, port: SerialPort, token: UInt64) {
+            self.grant = grant
+            self.port = port
+            self.token = token
+        }
+    }
+
     private final class Stream {
+        /// Loopback: the loop itself. Serial: received bytes, retained until the reader acknowledges them.
         var bytes: ByteStream
         var lastUsed: ContinuousClock.Instant
         var closed = false
+        var closeReason = BridgeError(.invalidStateError, "stream closed")
         let readers = Slot()
         let writers = Slot()
+        let serial: SerialLink?
 
-        init(capacity: Int, now: ContinuousClock.Instant) {
+        init(capacity: Int, now: ContinuousClock.Instant, serial: SerialLink? = nil) {
             bytes = ByteStream(capacity: capacity)
             lastUsed = now
+            self.serial = serial
         }
     }
 
@@ -46,15 +99,51 @@ public actor BridgeService {
         let stream: StreamID
     }
 
+    private struct ChoiceKey: Hashable {
+        let origin: String
+        let request: RequestID
+    }
+
+    private final class PendingChoice {
+        let filters: [PortFilter]
+        var task: Task<Void, Never>?
+        var result: Result<[String: any Sendable], BridgeError>?
+        var lastPolled: ContinuousClock.Instant
+        var finishedAt: ContinuousClock.Instant?
+        let waiters = Slot()
+
+        init(filters: [PortFilter], now: ContinuousClock.Instant) {
+            self.filters = filters
+            lastPolled = now
+        }
+    }
+
+    private struct Opening {
+        let stream: StreamID
+        let task: Task<Result<SerialPort, SerialError>, Never>
+    }
+
+    private static let revoked = BridgeError(.networkError, "permission for this port was revoked")
+
     private let limits: Limits
+    private let env: Environment
     private let clock = ContinuousClock()
     private var streams: [Key: Stream] = [:]
     private var nextToken: UInt64 = 1
     /// Pending hold timers by waiter token; kept here so the timer task only carries a Sendable token.
     private var timers: [UInt64: Slot] = [:]
+    private var choices: [ChoiceKey: PendingChoice] = [:]
+    /// Open ports by grant; at most one connection per grant.
+    private var connections: [PortID: Key] = [:]
+    private var openings: [PortID: Opening] = [:]
+    /// The device the user picked for a grant, by registry ID: tells apart devices that share an identity
+    /// (a vendor serial number reused on every unit). Not persisted.
+    private var chosenDevice: [PortID: UInt64] = [:]
+    private var connectionsObserver: (@Sendable (Set<PortID>) -> Void)?
 
-    public init(limits: Limits = Limits()) {
+    public init(limits: Limits = Limits(), environment: Environment = .inert()) {
         self.limits = limits
+        env = environment
     }
 
     public func handle(_ json: Data) async -> Data {
@@ -71,39 +160,306 @@ public actor BridgeService {
         }
     }
 
+    // MARK: Management (app UI)
+
+    /// Called with the set of grants that have an open port whenever it changes.
+    public func setConnectionsObserver(_ observer: (@Sendable (Set<PortID>) -> Void)?) {
+        connectionsObserver = observer
+        observer?(Set(connections.keys))
+    }
+
+    public var connectedPorts: Set<PortID> { Set(connections.keys) }
+
+    /// Revokes one grant and closes its port before returning. A save failure is rethrown after the
+    /// revocation took effect in memory.
+    public func revoke(_ id: PortID) async throws {
+        let outcome = Result { try env.grants.revoke(id) }
+        await reconcile()
+        _ = try outcome.get()
+    }
+
+    public func revokeAll(origin: String) async throws {
+        let outcome = Result { try env.grants.revokeAll(origin: origin) }
+        await reconcile()
+        try outcome.get()
+    }
+
+    public func removeInsecureException(_ origin: String) async throws {
+        let outcome = Result { try env.grants.removeInsecureException(origin) }
+        await reconcile()
+        try outcome.get()
+    }
+
+    /// Safari quit: session grants end.
+    public func endSession() async {
+        env.grants.clearSessionGrants()
+        await reconcile()
+    }
+
+    /// Closes every port whose grant is gone or whose origin is no longer allowed, and cancels choosers for
+    /// disallowed origins. Runs after every management change; requests also re-check on their own.
+    public func reconcile() async {
+        var closing: [SerialPort] = []
+        for (id, key) in connections where env.grants.grant(id, origin: key.origin) == nil || !env.grants.isAllowed(origin: key.origin) {
+            closing += teardown(key, reason: Self.revoked)
+        }
+        for (key, choice) in choices where choice.result == nil && !env.grants.isAllowed(origin: key.origin) {
+            choice.task?.cancel()
+        }
+        for port in closing { await port.close() }
+    }
+
+    // MARK: Dispatch
+
     private func perform(_ request: Request) async throws(BridgeError) -> [String: any Sendable] {
-        sweepIdle()
-        // Per-origin insecure-context exceptions arrive with the grant store in M3.
-        if let origin = request.origin, !Origin.isPotentiallyTrustworthy(origin) {
+        sweep()
+        if let origin = request.origin, !env.grants.isAllowed(origin: origin) {
             throw BridgeError(.securityError, "Web Serial requires a secure context")
         }
         switch request {
         case let .hello(maxChunkBytes):
             return ["maxChunkBytes": min(maxChunkBytes, limits.maxChunkBytes), "maxWaitMs": limits.maxWaitMs]
+        case .config:
+            return ["insecureOrigins": env.grants.insecureExceptions.map(\.origin)]
         case let .echo(_, data):
             return ["data": data.base64EncodedString()]
         case let .loopbackOpen(origin, id):
-            return ["credit": try open(Key(origin: origin, stream: id)).bytes.credit]
+            return ["credit": try openLoopback(Key(origin: origin, stream: id)).bytes.credit]
         case let .streamWrite(origin, id, offset, data, waitMs):
-            return try await write(Key(origin: origin, stream: id), offset: offset, data: data, waitMs: waitMs)
+            let stream = try lookup(Key(origin: origin, stream: id))
+            if let link = stream.serial {
+                return try await serialWrite(stream, link, offset: offset, data: data, waitMs: waitMs)
+            }
+            return try await write(stream, offset: offset, data: data, waitMs: waitMs)
         case let .streamRead(origin, id, offset, maxBytes, waitMs):
-            return try await read(Key(origin: origin, stream: id), offset: offset, maxBytes: maxBytes, waitMs: waitMs)
+            let stream = try lookup(Key(origin: origin, stream: id))
+            if let link = stream.serial {
+                return try await serialRead(stream, link, offset: offset, maxBytes: maxBytes, waitMs: waitMs)
+            }
+            return try await read(stream, offset: offset, maxBytes: maxBytes, waitMs: waitMs)
         case let .streamClose(origin, id):
-            close(Key(origin: origin, stream: id))
+            let key = Key(origin: origin, stream: id)
+            if streams[key]?.serial != nil { throw BridgeError(.invalidStateError, "a port's stream closes with port.close") }
+            _ = teardown(key, reason: BridgeError(.invalidStateError, "stream closed"))
             return [:]
+        case let .requestPort(origin, request, filters, waitMs):
+            return try await requestPort(ChoiceKey(origin: origin, request: request), filters: filters, waitMs: waitMs)
+        case let .getPorts(origin):
+            return ["ports": availablePorts(origin: origin)]
+        case let .forget(origin, id):
+            try await forget(origin: origin, id)
+            return [:]
+        case let .portOpen(origin, id, stream, options):
+            return try await openPort(origin: origin, id, stream: stream, options: options)
+        case let .portClose(origin, id):
+            if let key = connections[id], key.origin == origin {
+                for port in teardown(key, reason: BridgeError(.invalidStateError, "port closed")) { await port.close() }
+            }
+            return [:]
+        case let .portSetSignals(origin, id, signals):
+            let link = try openLink(origin: origin, id)
+            do {
+                try await link.port.setSignals(signals)
+            } catch {
+                throw Self.bridgeError(error)
+            }
+            return [:]
+        case let .portGetSignals(origin, id):
+            let link = try openLink(origin: origin, id)
+            do {
+                let s = try await link.port.signals()
+                return [
+                    "dataCarrierDetect": s.dataCarrierDetect, "clearToSend": s.clearToSend,
+                    "ringIndicator": s.ringIndicator, "dataSetReady": s.dataSetReady,
+                ]
+            } catch {
+                throw Self.bridgeError(error)
+            }
         }
     }
 
-    private func open(_ key: Key) throws(BridgeError) -> Stream {
-        if let existing = streams[key] {
-            existing.lastUsed = clock.now
-            return existing
+    // MARK: Ports and grants
+
+    /// Ports `origin` was granted whose device is plugged in (spec getPorts()). Never lists anything else.
+    private func availablePorts(origin: String) -> [[String: any Sendable]] {
+        let present = Set(env.devices.devices.map(\.id))
+        return env.grants.grants(origin: origin).filter { present.contains($0.device) }.map(Self.portEntry)
+    }
+
+    private static func portEntry(_ grant: Grant) -> [String: any Sendable] {
+        var info: [String: any Sendable] = [:]
+        if let ids = grant.usbIDs {
+            info["usbVendorId"] = Int(ids.vendorID)
+            info["usbProductId"] = Int(ids.productID)
         }
-        guard streams.count < limits.maxStreams,
-              streams.keys.count(where: { $0.origin == key.origin }) < limits.maxStreamsPerOrigin
+        return ["port": grant.id.raw, "info": info]
+    }
+
+    private func requestPort(_ key: ChoiceKey, filters: [PortFilter], waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+        if choices[key] == nil {
+            // One chooser per origin at a time; a page cannot stack prompts.
+            if choices.contains(where: { $0.key.origin == key.origin && $0.value.result == nil }) {
+                throw BridgeError(.invalidStateError, "another port request from this origin is pending")
+            }
+            let choice = PendingChoice(filters: filters, now: clock.now)
+            choices[key] = choice
+            let chooser = env.chooser
+            choice.task = Task { [weak self] in
+                let outcome = await chooser.choose(ChooserRequest(origin: key.origin, filters: filters))
+                await self?.finishChoice(key, outcome)
+            }
+            Task { [weak self, abandon = limits.chooserAbandonAfter] in
+                while let self, await self.watchChoice(key) {
+                    try? await Task.sleep(for: abandon / 3)
+                }
+            }
+        }
+        guard let choice = choices[key], choice.filters == filters else {
+            throw BridgeError(.invalidStateError, "request id reused with different filters")
+        }
+        choice.lastPolled = clock.now
+        if choice.result == nil { await wait(on: choice.waiters, ms: waitMs) }
+        guard let result = choice.result else { return ["status": "pending"] }
+        var body = try result.get()
+        body["status"] = "granted"
+        return body
+    }
+
+    /// Returns false once the choice is settled. Cancels a chooser nobody is polling for any more.
+    private func watchChoice(_ key: ChoiceKey) -> Bool {
+        guard let choice = choices[key], choice.result == nil else { return false }
+        if clock.now - choice.lastPolled > limits.chooserAbandonAfter {
+            log.notice("closing abandoned chooser")
+            choice.task?.cancel()
+        }
+        return true
+    }
+
+    private func finishChoice(_ key: ChoiceKey, _ outcome: ChooserOutcome) {
+        guard let choice = choices[key] else { return }
+        switch outcome {
+        case .cancelled:
+            // Spec wording (and Chrome's) for a dismissed chooser.
+            choice.result = .failure(BridgeError(.notFoundError, "No port selected by the user."))
+        case let .selected(device, lifetime):
+            if !env.grants.isAllowed(origin: key.origin) {
+                choice.result = .failure(BridgeError(.securityError, "Web Serial requires a secure context"))
+            } else if !device.matches(choice.filters) {
+                choice.result = .failure(BridgeError(.notFoundError, "No port selected by the user."))
+            } else {
+                do {
+                    let grant = try env.grants.add(origin: key.origin, device: device, lifetime: lifetime)
+                    chosenDevice[grant.id] = device.registryID
+                    choice.result = .success(Self.portEntry(grant))
+                } catch {
+                    choice.result = .failure(BridgeError(.unknownError, "could not save the permission"))
+                }
+            }
+        }
+        choice.finishedAt = clock.now
+        choice.waiters.wake()
+    }
+
+    private func forget(origin: String, _ id: PortID) async throws(BridgeError) {
+        do {
+            try env.grants.revoke(id, origin: origin)
+        } catch {
+            // The grant is gone in memory; only the saved copy may linger. Spec forget() cannot fail, and the
+            // management UI shows the save problem.
+            log.error("forget could not be saved: \(String(describing: error), privacy: .public)")
+        }
+        chosenDevice[id] = nil
+        await reconcile()
+    }
+
+    /// The present device for a grant: the one the user picked if it is still there, else the first with
+    /// the same identity.
+    private func device(for grant: Grant) -> SerialDevice? {
+        let present = env.devices.devices.filter { $0.id == grant.device }
+        return present.first { $0.registryID == chosenDevice[grant.id] } ?? present.first
+    }
+
+    private func openPort(origin: String, _ id: PortID, stream: StreamID, options: SerialOptions) async throws(BridgeError) -> [String: any Sendable] {
+        guard let grant = env.grants.grant(id, origin: origin) else { throw BridgeError(.notFoundError, "unknown port") }
+        let key = Key(origin: origin, stream: stream)
+        if let existing = connections[id] {
+            // A resend of the open that succeeded is answered again; anything else is a second open.
+            guard existing == key, let s = streams[key], let link = s.serial else {
+                throw BridgeError(.invalidStateError, "port is already open")
+            }
+            return ["credit": limits.serialWriteWindow - link.txInFlight]
+        }
+        if let opening = openings[id] {
+            guard opening.stream == stream else { throw BridgeError(.invalidStateError, "port is already open") }
+            _ = await opening.task.value
+            guard connections[id] == key else { throw BridgeError(.networkError, "failed to open the port") }
+            return ["credit": limits.serialWriteWindow]
+        }
+        guard streams[key] == nil else { throw BridgeError(.invalidStateError, "stream id in use") }
+        try checkStreamLimits(origin: origin)
+        guard let device = device(for: grant) else { throw BridgeError(.networkError, "device is not connected") }
+        let task = Task { () -> Result<SerialPort, SerialError> in
+            do throws(SerialError) {
+                return .success(try await SerialPort.open(path: device.path, options: options))
+            } catch {
+                return .failure(error)
+            }
+        }
+        openings[id] = Opening(stream: stream, task: task)
+        let result = await task.value
+        openings[id] = nil
+        let port: SerialPort
+        switch result {
+        case let .failure(error): throw Self.bridgeError(error)
+        case let .success(opened): port = opened
+        }
+        // Permission may have been withdrawn while the device was opening.
+        guard env.grants.grant(id, origin: origin) != nil, env.grants.isAllowed(origin: origin) else {
+            await port.close()
+            throw Self.revoked
+        }
+        let link = SerialLink(grant: id, port: port, token: nextToken)
+        nextToken += 1
+        streams[key] = Stream(capacity: limits.maxChunkBytes, now: clock.now, serial: link)
+        connections[id] = key
+        connectionsObserver?(Set(connections.keys))
+        return ["credit": limits.serialWriteWindow]
+    }
+
+    /// The open link for a granted port, re-checking the grant on every use.
+    private func openLink(origin: String, _ id: PortID) throws(BridgeError) -> SerialLink {
+        guard let key = connections[id], key.origin == origin, let stream = streams[key], let link = stream.serial else {
+            throw BridgeError(.invalidStateError, "port is not open")
+        }
+        try checkGrant(stream, link, key)
+        stream.lastUsed = clock.now
+        return link
+    }
+
+    private func checkGrant(_ stream: Stream, _ link: SerialLink, _ key: Key) throws(BridgeError) {
+        guard env.grants.grant(link.grant, origin: key.origin) != nil else {
+            for port in teardown(key, reason: Self.revoked) { Task { await port.close() } }
+            throw Self.revoked
+        }
+    }
+
+    // MARK: Streams
+
+    private func checkStreamLimits(origin: String) throws(BridgeError) {
+        guard streams.count + openings.count < limits.maxStreams,
+              streams.keys.count(where: { $0.origin == origin }) < limits.maxStreamsPerOrigin
         else {
             throw BridgeError(.invalidStateError, "too many open streams")
         }
+    }
+
+    private func openLoopback(_ key: Key) throws(BridgeError) -> Stream {
+        if let existing = streams[key] {
+            guard existing.serial == nil else { throw BridgeError(.invalidStateError, "stream id in use") }
+            existing.lastUsed = clock.now
+            return existing
+        }
+        try checkStreamLimits(origin: key.origin)
         let stream = Stream(capacity: limits.loopbackCapacity, now: clock.now)
         streams[key] = stream
         return stream
@@ -111,43 +467,120 @@ public actor BridgeService {
 
     private func lookup(_ key: Key) throws(BridgeError) -> Stream {
         guard let stream = streams[key] else { throw BridgeError(.invalidStateError, "stream is not open") }
+        if let link = stream.serial { try checkGrant(stream, link, key) }
         stream.lastUsed = clock.now
         return stream
     }
 
-    private func close(_ key: Key) {
-        guard let stream = streams.removeValue(forKey: key) else { return }
+    /// Ends a stream: wakes its held requests with `reason`, forgets its port. Returns the port to close
+    /// (the caller awaits it when it can, so revocation completes before it reports back).
+    private func teardown(_ key: Key, reason: BridgeError) -> [SerialPort] {
+        guard let stream = streams.removeValue(forKey: key) else { return [] }
         stream.closed = true
+        stream.closeReason = reason
         stream.readers.wake()
         stream.writers.wake()
+        guard let link = stream.serial else { return [] }
+        connections[link.grant] = nil
+        connectionsObserver?(Set(connections.keys))
+        return [link.port]
     }
 
-    private func write(_ key: Key, offset: Int, data: Data, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+    private func write(_ stream: Stream, offset: Int, data: Data, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
         guard data.count <= limits.maxChunkBytes else {
             throw BridgeError(.dataError, "write of \(data.count) bytes exceeds maxChunkBytes \(limits.maxChunkBytes)")
         }
-        let stream = try lookup(key)
         // An empty write is a request for credit; a fully duplicate write is answered at once.
         if stream.bytes.credit == 0, data.isEmpty || offset + data.count > stream.bytes.end {
             await wait(on: stream.writers, ms: waitMs)
-            if stream.closed { throw BridgeError(.invalidStateError, "stream closed") }
+            if stream.closed { throw stream.closeReason }
         }
         if try stream.bytes.write(offset: offset, data: data) > 0 { stream.readers.wake() }
         return ["offset": stream.bytes.end, "credit": stream.bytes.credit]
     }
 
-    private func read(_ key: Key, offset: Int, maxBytes: Int, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
-        let stream = try lookup(key)
+    private func read(_ stream: Stream, offset: Int, maxBytes: Int, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
         guard try stream.bytes.acknowledge(through: offset) else {
             return ["offset": offset, "data": ""]
         }
         stream.writers.wake()
         if stream.bytes.available(from: offset) == 0 {
             await wait(on: stream.readers, ms: waitMs)
-            if stream.closed { throw BridgeError(.invalidStateError, "stream closed") }
+            if stream.closed { throw stream.closeReason }
         }
         let data = stream.bytes.read(from: offset, max: min(maxBytes, limits.maxChunkBytes))
         return ["offset": offset, "data": data.base64EncodedString()]
+    }
+
+    /// Accepts the bytes past the write cursor (up to the credit window) and queues them for the device in
+    /// order. Replies before they reach the kernel; a later write reports a device failure.
+    private func serialWrite(_ stream: Stream, _ link: SerialLink, offset: Int, data: Data, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+        guard data.count <= limits.maxChunkBytes else {
+            throw BridgeError(.dataError, "write of \(data.count) bytes exceeds maxChunkBytes \(limits.maxChunkBytes)")
+        }
+        if let failure = link.txFailure { throw failure }
+        guard offset <= link.txEnd else {
+            throw BridgeError(.invalidStateError, "write at \(offset) skips past stream end \(link.txEnd)")
+        }
+        let hasFresh = offset + data.count > link.txEnd
+        if limits.serialWriteWindow - link.txInFlight <= 0, data.isEmpty || hasFresh {
+            await wait(on: stream.writers, ms: waitMs)
+            if stream.closed { throw stream.closeReason }
+            if let failure = link.txFailure { throw failure }
+        }
+        let fresh = data.dropFirst(link.txEnd - offset)
+        let accepted = Data(fresh.prefix(max(0, limits.serialWriteWindow - link.txInFlight)))
+        if !accepted.isEmpty {
+            link.txEnd += accepted.count
+            link.txInFlight += accepted.count
+            let previous = link.txTail
+            let port = link.port
+            let token = link.token
+            link.txTail = Task { [weak self] in
+                await previous?.value
+                var failure: SerialError?
+                do throws(SerialError) {
+                    try await port.write(accepted)
+                } catch {
+                    failure = error
+                }
+                await self?.serialWritten(token: token, count: accepted.count, failure: failure)
+            }
+        }
+        return ["offset": link.txEnd, "credit": limits.serialWriteWindow - link.txInFlight]
+    }
+
+    private func serialWritten(token: UInt64, count: Int, failure: SerialError?) {
+        guard let stream = streams.values.first(where: { $0.serial?.token == token }), let link = stream.serial else { return }
+        link.txInFlight -= count
+        if let failure, link.txFailure == nil { link.txFailure = Self.bridgeError(failure) }
+        stream.writers.wake()
+    }
+
+    /// Serves bytes the reader has not acknowledged; when there are none, pulls from the device, holding up
+    /// to the wait time. Non-fatal receive errors are reported once, at their position (M4 makes them
+    /// resend-safe).
+    private func serialRead(_ stream: Stream, _ link: SerialLink, offset: Int, maxBytes: Int, waitMs: Int) async throws(BridgeError) -> [String: any Sendable] {
+        guard try stream.bytes.acknowledge(through: offset) else {
+            return ["offset": offset, "data": ""]
+        }
+        let limit = min(maxBytes, limits.maxChunkBytes)
+        if stream.bytes.available(from: offset) == 0 {
+            let ms = min(waitMs, limits.maxWaitMs)
+            let result: SerialPort.ReadResult
+            do {
+                result = try await link.port.read(maxBytes: min(limit, stream.bytes.credit), timeout: .milliseconds(ms))
+            } catch {
+                if stream.closed { throw stream.closeReason }
+                throw Self.bridgeError(error)
+            }
+            if stream.closed { throw stream.closeReason }
+            if case let .data(bytes) = result {
+                // Appended at the end: a concurrent, superseded read may have advanced it meanwhile.
+                _ = try stream.bytes.write(offset: stream.bytes.end, data: bytes)
+            }
+        }
+        return ["offset": offset, "data": stream.bytes.read(from: offset, max: limit).base64EncodedString()]
     }
 
     /// Parks the caller until woken or `ms` elapses. A newer waiter on the same slot supersedes (wakes) the
@@ -176,10 +609,28 @@ public actor BridgeService {
         if slot.token == token { slot.wake() }
     }
 
-    private func sweepIdle() {
-        let cutoff = clock.now - limits.idleTimeout
-        for (key, stream) in streams where stream.lastUsed < cutoff {
-            close(key)
+    private func sweep() {
+        let now = clock.now
+        for (key, stream) in streams where stream.lastUsed < now - limits.idleTimeout {
+            for port in teardown(key, reason: BridgeError(.invalidStateError, "stream closed after idling")) {
+                Task { await port.close() }
+            }
+        }
+        choices = choices.filter { _, choice in
+            guard let finished = choice.finishedAt else { return true }
+            return now - finished < limits.chooserResultRetention
         }
     }
+
+    private static func bridgeError(_ error: SerialError) -> BridgeError {
+        // TypeError (invalid options) cannot cross the bridge; the schema admits only valid options, so it
+        // means a request the polyfill should have rejected.
+        BridgeError(ErrorName(rawValue: error.kind.rawValue) ?? .dataError, error.message)
+    }
+}
+
+/// Dismisses every request: for services with no UI (tests, loopback-only use).
+public struct CancellingChooser: PortChooser {
+    public init() {}
+    public func choose(_ request: ChooserRequest) async -> ChooserOutcome { .cancelled }
 }

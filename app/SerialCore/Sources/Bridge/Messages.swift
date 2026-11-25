@@ -1,8 +1,11 @@
 import Foundation
+import SerialCore
 
-/// Bridge protocol v1 (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
+/// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 1
+    public static let version = 2
+    /// Most filters one requestPort may carry; far more than any real page needs.
+    public static let maxFilters = 64
     /// Hard cap on any `data` field, matching MAX_DATA_BYTES in the extension (ADR 0007).
     public static let maxDataBytes = 16 * 1024 * 1024
     public static let maxWaitMs = 120_000
@@ -44,22 +47,79 @@ public struct StreamID: Hashable, Sendable, CustomStringConvertible {
     public var description: String { raw }
 }
 
+/// 128-bit id the polyfill picks for one requestPort call, so resends attach to the same chooser.
+public struct RequestID: Hashable, Sendable, CustomStringConvertible {
+    public let raw: String
+    public var description: String { raw }
+}
+
+/// The handle a page holds for a granted port: random per grant (so per origin), never derived from the
+/// device, so it cannot be correlated across origins (ADR 0009).
+public struct PortID: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let raw: String
+    public var description: String { raw }
+
+    init(raw: String) {
+        self.raw = raw
+    }
+
+    static func random() -> PortID {
+        var g = SystemRandomNumberGenerator()
+        return PortID(raw: (0..<4).map { _ in String(format: "%08x", g.next() as UInt32) }.joined())
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        guard (try? hexIDPattern.wholeMatch(in: raw)) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "malformed port id"))
+        }
+        self.raw = raw
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(raw)
+    }
+}
+
+/// Web Serial `SerialPortFilter` restricted to USB (Bluetooth service class filters are not supported).
+public struct PortFilter: Hashable, Sendable {
+    public let vendorID: UInt16
+    public let productID: UInt16?
+
+    public init(vendorID: UInt16, productID: UInt16? = nil) {
+        self.vendorID = vendorID
+        self.productID = productID
+    }
+}
+
 public enum Request: Equatable, Sendable {
-    /// The page origin behind the request; nil for the background's own hello.
+    /// The page origin behind the request; nil for the background's own requests (hello, config).
     public var origin: String? {
         switch self {
-        case .hello: nil
+        case .hello, .config: nil
         case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
         case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _): origin
+        case let .requestPort(origin, _, _, _), let .getPorts(origin), let .forget(origin, _): origin
+        case let .portOpen(origin, _, _, _), let .portClose(origin, _): origin
+        case let .portSetSignals(origin, _, _), let .portGetSignals(origin, _): origin
         }
     }
 
     case hello(maxChunkBytes: Int)
+    case config
     case echo(origin: String, data: Data)
     case loopbackOpen(origin: String, stream: StreamID)
     case streamWrite(origin: String, stream: StreamID, offset: Int, data: Data, waitMs: Int)
     case streamRead(origin: String, stream: StreamID, offset: Int, maxBytes: Int, waitMs: Int)
     case streamClose(origin: String, stream: StreamID)
+    case requestPort(origin: String, request: RequestID, filters: [PortFilter], waitMs: Int)
+    case getPorts(origin: String)
+    case forget(origin: String, port: PortID)
+    case portOpen(origin: String, port: PortID, stream: StreamID, options: SerialOptions)
+    case portClose(origin: String, port: PortID)
+    case portSetSignals(origin: String, port: PortID, signals: OutputSignals)
+    case portGetSignals(origin: String, port: PortID)
 }
 
 public struct Envelope: Equatable, Sendable {
@@ -74,7 +134,7 @@ public enum Reply: Sendable {
 
 // Origins as serialized by URL.origin for http(s); same pattern as the extension.
 nonisolated(unsafe) private let originPattern = #/https?://(?:[a-z0-9.\-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?/#
-nonisolated(unsafe) private let streamPattern = #/[0-9a-f]{32}/#
+nonisolated(unsafe) let hexIDPattern = #/[0-9a-f]{32}/#
 private let maxID = 9_007_199_254_740_991 // Number.MAX_SAFE_INTEGER
 
 extension Envelope {
@@ -105,15 +165,21 @@ extension Envelope {
     }
 
     private static func parseBody(type: String, fields f: inout Fields) throws(ProtocolViolation) -> Request {
-        if type == "hello" {
+        switch type {
+        case "hello", "config":
             if f.has("origin") { throw ProtocolViolation(path: "request.origin", detail: "unknown field") }
             var b = try f.object("body")
-            let max = try b.integer("maxChunkBytes", min: 1, max: BridgeProtocol.maxDataBytes)
+            let request: Request = type == "hello"
+                ? .hello(maxChunkBytes: try b.integer("maxChunkBytes", min: 1, max: BridgeProtocol.maxDataBytes))
+                : .config
             try b.finish()
-            return .hello(maxChunkBytes: max)
+            return request
+        case "echo", "loopback.open", "stream.write", "stream.read", "stream.close", "serial.requestPort",
+             "serial.getPorts", "port.forget", "port.open", "port.close", "port.setSignals", "port.getSignals":
+            break
+        default:
+            throw ProtocolViolation(path: "request.type", detail: "unknown value")
         }
-        let known = ["echo", "loopback.open", "stream.write", "stream.read", "stream.close"]
-        guard known.contains(type) else { throw ProtocolViolation(path: "request.type", detail: "unknown value") }
         let origin = try f.string("origin", maxLength: 300, matching: originPattern)
         var b = try f.object("body")
         let request: Request
@@ -132,15 +198,61 @@ extension Envelope {
                 origin: origin, stream: try stream(&b), offset: try b.integer("offset", min: 0, max: maxID),
                 maxBytes: try b.integer("maxBytes", min: 1, max: BridgeProtocol.maxDataBytes),
                 waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
-        default:
+        case "stream.close":
             request = .streamClose(origin: origin, stream: try stream(&b))
+        case "serial.requestPort":
+            request = .requestPort(
+                origin: origin, request: RequestID(raw: try b.string("request", maxLength: 32, matching: hexIDPattern)),
+                filters: try b.objects("filters", maxCount: BridgeProtocol.maxFilters, filter),
+                waitMs: try b.integer("waitMs", min: 0, max: BridgeProtocol.maxWaitMs))
+        case "serial.getPorts":
+            request = .getPorts(origin: origin)
+        case "port.forget":
+            request = .forget(origin: origin, port: try port(&b))
+        case "port.open":
+            request = .portOpen(origin: origin, port: try port(&b), stream: try stream(&b), options: try options(&b))
+        case "port.close":
+            request = .portClose(origin: origin, port: try port(&b))
+        case "port.setSignals":
+            let port = try port(&b)
+            let signals = OutputSignals(
+                dataTerminalReady: try b.optionalBoolean("dataTerminalReady"),
+                requestToSend: try b.optionalBoolean("requestToSend"),
+                break: try b.optionalBoolean("break"))
+            // Spec: setSignals({}) is a TypeError; the polyfill rejects it first, so reaching here is a bug.
+            guard signals != OutputSignals() else { throw ProtocolViolation(path: "request.body", detail: "no signals") }
+            request = .portSetSignals(origin: origin, port: port, signals: signals)
+        default:
+            request = .portGetSignals(origin: origin, port: try port(&b))
         }
         try b.finish()
         return request
     }
 
     private static func stream(_ b: inout Fields) throws(ProtocolViolation) -> StreamID {
-        StreamID(raw: try b.string("stream", maxLength: 32, matching: streamPattern))
+        StreamID(raw: try b.string("stream", maxLength: 32, matching: hexIDPattern))
+    }
+
+    private static func port(_ b: inout Fields) throws(ProtocolViolation) -> PortID {
+        PortID(raw: try b.string("port", maxLength: 32, matching: hexIDPattern))
+    }
+
+    /// Spec: a filter needs usbVendorId; usbProductId alone, or an empty filter, is a TypeError page-side.
+    private static func filter(_ f: inout Fields) throws(ProtocolViolation) -> PortFilter {
+        let vendor = try f.integer("usbVendorId", min: 0, max: Int(UInt16.max))
+        let product = try f.optionalInteger("usbProductId", min: 0, max: Int(UInt16.max))
+        try f.finish()
+        return PortFilter(vendorID: UInt16(vendor), productID: product.map { UInt16($0) })
+    }
+
+    /// Every option is explicit on the wire; the polyfill applies the spec defaults.
+    private static func options(_ b: inout Fields) throws(ProtocolViolation) -> SerialOptions {
+        SerialOptions(
+            baudRate: try b.integer("baudRate", min: 1, max: Int(UInt32.max)),
+            dataBits: try b.integerChoice("dataBits", [7: .seven, 8: .eight]),
+            stopBits: try b.integerChoice("stopBits", [1: .one, 2: .two]),
+            parity: try b.choice("parity", ["none": .none, "even": .even, "odd": .odd]),
+            flowControl: try b.choice("flowControl", ["none": .none, "hardware": .hardware]))
     }
 }
 
@@ -175,6 +287,30 @@ extension Reply {
 }
 
 public enum Origin {
+    /// A serialized http(s) origin in the form the extension sends (`URL.origin`).
+    public static func isWellFormed(_ origin: String) -> Bool {
+        origin.utf8.count <= 300 && (try? originPattern.wholeMatch(in: origin)) != nil
+    }
+
+    /// Turns what a user types for an insecure-origin exception ("homeassistant.local:8123",
+    /// "http://ha.lan:8123/dashboard") into a serialized http origin, or nil if it is not a plain-HTTP
+    /// origin that needs one (https and loopback origins are already secure contexts).
+    public static func insecureOrigin(fromUserInput input: String) -> String? {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.contains("://") { text = "http://" + text }
+        guard let components = URLComponents(string: text), components.scheme?.lowercased() == "http",
+              let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil
+        else { return nil }
+        var origin = "http://" + host
+        if let port = components.port, port != 80 {
+            guard (1...65535).contains(port) else { return nil }
+            origin += ":\(port)"
+        }
+        guard isWellFormed(origin), !isPotentiallyTrustworthy(origin) else { return nil }
+        return origin
+    }
+
     /// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy for the http(s) origins the
     /// schema admits. The background checks this too; the app does not rely on it (ADR 0002).
     public static func isPotentiallyTrustworthy(_ origin: String) -> Bool {

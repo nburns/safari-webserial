@@ -10,9 +10,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "SerialCore"),
-        // Bridge protocol v1, native side: strict validation and request handling (docs/protocol.md).
-        .target(name: "Bridge"),
-        .testTarget(name: "SerialCoreTests", dependencies: ["SerialCore"]),
-        .testTarget(name: "BridgeTests", dependencies: ["Bridge"]),
+        // Bridge protocol, native side: strict validation, grants, chooser core and port serving
+        // (docs/protocol.md, ADR 0009). UI-free; the app supplies the chooser window.
+        .target(name: "Bridge", dependencies: ["SerialCore"]),
+        // socat PTY pairs for tests; never linked into the app.
+        .target(name: "TestSupport", path: "Sources/TestSupport"),
+        .testTarget(name: "SerialCoreTests", dependencies: ["SerialCore", "TestSupport"]),
+        .testTarget(name: "BridgeTests", dependencies: ["Bridge", "SerialCore", "TestSupport"]),
     ]
 )
