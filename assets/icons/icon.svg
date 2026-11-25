@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Full-bleed extension icon (manifest "icons": Safari Settings, extension lists). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3486ea"/>
+      <stop offset="1" stop-color="#0d5bc8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14.5" fill="url(#bg)"/>
+  <g fill="#ffffff" transform="translate(8 8) scale(0.75)">
+    <path fill-rule="evenodd" d="M22 4h20a6 6 0 0 1 6 6v20a6 6 0 0 1-6 6H22a6 6 0 0 1-6-6V10a6 6 0 0 1 6-6zm2 8h4v8h-4v-8zm12 0h4v8h-4v-8z"/>
+    <rect x="24" y="36" width="16" height="8"/>
+    <path d="M28 44h8v12a4 4 0 0 1-8 0V44z"/>
+  </g>
+</svg>

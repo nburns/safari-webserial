@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- App icon (Finder, DMG, Dock during alerts): macOS-style rounded rect inside the 1024 canvas
+     with the standard margins (824 pt content). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3486ea"/>
+      <stop offset="1" stop-color="#0d5bc8"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#000000" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
+  <g fill="#ffffff" transform="translate(203 203) scale(9.65625)">
+    <path fill-rule="evenodd" d="M22 4h20a6 6 0 0 1 6 6v20a6 6 0 0 1-6 6H22a6 6 0 0 1-6-6V10a6 6 0 0 1 6-6zm2 8h4v8h-4v-8zm12 0h4v8h-4v-8z"/>
+    <rect x="24" y="36" width="16" height="8"/>
+    <path d="M28 44h8v12a4 4 0 0 1-8 0V44z"/>
+  </g>
+</svg>
