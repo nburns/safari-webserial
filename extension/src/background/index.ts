@@ -1,4 +1,4 @@
-import { BridgeError, CONTENT_PORT_NAME, type CallRequest, type CallReply, type NativeBody, parseCallRequest } from "../protocol";
+import { BridgeError, CONTENT_PORT_NAME, MAX_CALLS_IN_FLIGHT, type CallRequest, type CallReply, type NativeBody, parseCallRequest } from "../protocol";
 import { NativeLink } from "./native";
 import { isPotentiallyTrustworthy, senderOrigin } from "./origin";
 import { TokenBucket } from "./rate";
@@ -37,6 +37,7 @@ browser.runtime.onConnect.addListener((port) => {
   // Secure contexts only (ADR 0002); per-origin insecure exceptions come from the app in M3.
   const allowed = isPotentiallyTrustworthy(origin);
   let open = true;
+  let inFlight = 0;
   port.onDisconnect.addListener(() => {
     open = false;
   });
@@ -64,9 +65,16 @@ browser.runtime.onConnect.addListener((port) => {
       reply(toWire(req.cid, new BridgeError("SecurityError", "Web Serial requires a secure context")));
       return;
     }
-    handle(req, origin).then(
-      (body) => reply({ cid: req.cid, type: "result", body }),
-      (err: unknown) => reply(toWire(req.cid, err)),
-    );
+    if (inFlight >= MAX_CALLS_IN_FLIGHT) {
+      reply(toWire(req.cid, new BridgeError("InvalidStateError", "too many calls in flight")));
+      return;
+    }
+    inFlight++;
+    handle(req, origin)
+      .then(
+        (body) => reply({ cid: req.cid, type: "result", body }),
+        (err: unknown) => reply(toWire(req.cid, err)),
+      )
+      .finally(() => inFlight--);
   });
 });

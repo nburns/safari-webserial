@@ -1,6 +1,7 @@
 import {
   BridgeError,
   CONTENT_PORT_NAME,
+  MAX_CALLS_IN_FLIGHT,
   type CallReply,
   type CallRequest,
   parseCallReply,
@@ -84,7 +85,13 @@ function start(): void {
       return;
     }
     if (inFlight.has(request.cid)) {
-      fail(request.cid, new BridgeError("DataError", `duplicate call id ${request.cid}`));
+      // Not via fail(): that would also forget the original call with this id.
+      const error = new BridgeError("DataError", `duplicate call id ${request.cid}`).toWire();
+      page.postMessage({ cid: request.cid, type: "error", error } satisfies CallReply);
+      return;
+    }
+    if (inFlight.size >= MAX_CALLS_IN_FLIGHT) {
+      fail(request.cid, new BridgeError("InvalidStateError", "too many calls in flight"));
       return;
     }
     const entry: InFlight = { request, resends: 0 };

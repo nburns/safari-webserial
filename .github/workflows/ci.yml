@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install tools
+        run: brew install xcodegen shellcheck
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+
+      - name: Lint
+        working-directory: extension
+        run: npm run lint
+
+      - name: Typecheck
+        working-directory: extension
+        run: npm run typecheck
+
+      - name: Shellcheck
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.sh' | xargs -0 shellcheck --
+
+      - name: Test
+        run: make test
+
+      - name: Build (unsigned)
+        run: make build-unsigned

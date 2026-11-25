@@ -209,3 +209,35 @@ private func bytes(_ body: [String: Any]?) -> [UInt8] {
         #expect(await call(service, request("loopback.open", ["stream": String(repeating: "c", count: 32)])).errorName == "InvalidStateError")
     }
 }
+
+@Suite struct Hardening {
+    @Test func insecureOriginsAreRejectedNatively() async {
+        let service = BridgeService()
+        for o in ["http://example.com", "http://192.168.1.10:8123", "http://127.0.0.1.evil.com"] {
+            #expect(await call(service, request("echo", origin: o, ["data": ""])).errorName == "SecurityError", "\(o)")
+        }
+        for o in ["https://example.com", "http://localhost:8080", "http://app.localhost", "http://127.0.0.1:3000", "http://[::1]:80"] {
+            #expect(await call(service, request("echo", origin: o, ["data": ""])).errorName == nil, "\(o)")
+        }
+    }
+
+    @Test func maxSizeWorstCaseBase64FitsTheRequestCapAndReplyIsUnescaped() async {
+        // 0xFF bytes encode to all-'/' base64, the worst case for JSON slash escaping.
+        let payload = Data(repeating: 0xFF, count: BridgeProtocol.maxDataBytes)
+        let object: [String: Any] = ["v": 1, "id": 5, "type": "echo", "origin": origin, "body": ["data": payload.base64EncodedString()]]
+        let json = try! JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+        let raw: Data = await BridgeService().handle(json)
+        #expect(raw.count < payload.count / 3 * 4 + 1024)
+        #expect(!raw.contains(Data(#"\/"#.utf8)))
+        let reply = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
+        #expect(reply["type"] as? String == "result")
+    }
+
+    @Test func errorMessagesAreBounded() async {
+        let longKey = String(repeating: "k", count: 5000)
+        let raw: Data = await BridgeService().handle(request("echo", ["data": "", longKey: 1]))
+        let reply = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
+        let message = (reply["error"] as? [String: Any])?["message"] as? String
+        #expect((message?.count ?? .max) <= 500)
+    }
+}

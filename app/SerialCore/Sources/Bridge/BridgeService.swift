@@ -4,10 +4,11 @@ import Foundation
 /// Treats every request as untrusted input. Streams are scoped to the origin that opened them.
 public actor BridgeService {
     public struct Limits: Sendable {
-        /// The app's ceiling for one chunk; hello negotiates min(this, the extension's ceiling).
+        /// The app's ceiling for one chunk; hello negotiates min(this, the extension's ceiling). A latency
+        /// budget, not a Safari limit (ADR 0007).
         public var maxChunkBytes = 1024 * 1024
-        /// Longest the app holds a read (or a write waiting for credit) before replying empty.
-        public var maxWaitMs = 25_000
+        /// Longest the app holds a read (or a write waiting for credit) before replying empty (ADR 0007).
+        public var maxWaitMs = 20_000
         public var loopbackCapacity = 1024 * 1024
         public var maxStreamsPerOrigin = 16
         public var maxStreams = 64
@@ -72,6 +73,10 @@ public actor BridgeService {
 
     private func perform(_ request: Request) async throws(BridgeError) -> [String: any Sendable] {
         sweepIdle()
+        // Per-origin insecure-context exceptions arrive with the grant store in M3.
+        if let origin = request.origin, !Origin.isPotentiallyTrustworthy(origin) {
+            throw BridgeError(.securityError, "Web Serial requires a secure context")
+        }
         switch request {
         case let .hello(maxChunkBytes):
             return ["maxChunkBytes": min(maxChunkBytes, limits.maxChunkBytes), "maxWaitMs": limits.maxWaitMs]
@@ -90,7 +95,10 @@ public actor BridgeService {
     }
 
     private func open(_ key: Key) throws(BridgeError) -> Stream {
-        if let existing = streams[key] { return existing }
+        if let existing = streams[key] {
+            existing.lastUsed = clock.now
+            return existing
+        }
         guard streams.count < limits.maxStreams,
               streams.keys.count(where: { $0.origin == key.origin }) < limits.maxStreamsPerOrigin
         else {
@@ -155,7 +163,9 @@ public actor BridgeService {
             slot.continuation = continuation
             timers[token] = slot
             Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(ms))
+                // Default timer leeway added 5-6% to long holds in testing (90 s became 95.3 s), enough to
+                // overrun the extension's timeout margin; holds must end on time.
+                try? await Task.sleep(for: .milliseconds(ms), tolerance: .milliseconds(50))
                 await self?.expire(token)
             }
         }

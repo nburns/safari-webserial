@@ -9,6 +9,7 @@ make ext            # build extension TS -> extension/dist
 make generate       # xcodegen generate (app/WebSerial.xcodeproj, gitignored)
 make build          # full build (signing per app/Config/Local.xcconfig)
 make build-unsigned # CODE_SIGNING_ALLOWED=NO, used by CI
+make install        # Release build, notarize, re-register appex, relaunch Safari (WEBSERIAL_DEV=1 adds page dev hooks)
 make test           # extension vitest + SerialCore swift test
 make clean
 ```

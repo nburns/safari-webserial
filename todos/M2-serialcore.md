@@ -7,3 +7,4 @@
 - [ ] setSignals/getSignals (DTR/RTS/CTS/DCD/DSR/RI), break (TIOCSBRK)
 - [ ] Hotplug connect/disconnect notifications
 - [ ] Integration tests against `socat` PTY pairs (no hardware required)
+- [ ] Opt out of App Nap while ports are open (`ProcessInfo.beginActivity`, latency-critical): M1 saw 5-6% timer leeway on the launchd-spawned app (ADR 0007)

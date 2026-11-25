@@ -6,14 +6,17 @@ export { SchemaError } from "./schema";
 // Bump on any wire change; docs/protocol.md is the spec.
 export const PROTOCOL_VERSION = 1;
 
-// Largest chunk the extension side will put in one native message, before base64. Bounded by
-// Safari's native-messaging size cap (ADR 0007); the app has its own ceiling and hello takes the min.
-export const EXTENSION_MAX_CHUNK_BYTES = 1024 * 1024;
+// Largest payload the extension side will put in one message, before base64: half the largest native reply
+// Safari was seen to deliver (ADR 0007). The app has its own, smaller ceiling; hello takes the min.
+export const EXTENSION_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 
-// Hard cap on any `data` field. Larger than chunk ceilings so echo can probe Safari's cap.
-export const MAX_DATA_BYTES = 64 * 1024 * 1024;
+// Hard cap on any `data` field, echo included.
+export const MAX_DATA_BYTES = EXTENSION_MAX_CHUNK_BYTES;
 
 export const MAX_WAIT_MS = 120_000;
+
+/** Per page channel: bounds memory a page can pin in the content script and the shared background. */
+export const MAX_CALLS_IN_FLIGHT = 64;
 
 /** runtime.Port name used between content scripts and the background. */
 export const CONTENT_PORT_NAME = "webserial";
@@ -194,6 +197,7 @@ export const BASE_TIMEOUT_MS = 5000;
 export function timeoutFor(type: CallType | NativeType, body: unknown): number {
   const b = body as { waitMs?: number; data?: string };
   const wait = type === "stream.read" || type === "stream.write" ? (b.waitMs ?? 0) : 0;
-  const transfer = typeof b.data === "string" ? Math.floor(b.data.length / 10_000) : 0;
+  // ~1 ms per 1000 base64 chars: well under the ~3 MB/s observed for 32 MiB echoes (ADR 0007).
+  const transfer = typeof b.data === "string" ? Math.floor(b.data.length / 1000) : 0;
   return BASE_TIMEOUT_MS + wait + transfer;
 }

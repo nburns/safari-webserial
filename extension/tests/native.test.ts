@@ -151,3 +151,30 @@ describe("TokenBucket", () => {
     expect(granted).toBe(5);
   });
 });
+
+describe("NativeLink negotiation", () => {
+  beforeEach(() => {
+    installBrowserGlobal();
+    vi.useFakeTimers();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  test("info retries a hello lost to a port drop and never leaks internal errors", async () => {
+    const { link, ports, current, answerHello } = setup();
+    const negotiated = link.negotiated();
+    await vi.advanceTimersByTimeAsync(0);
+    current().drop("appex recycled");
+    await vi.advanceTimersByTimeAsync(250);
+    expect(ports).toHaveLength(2);
+    answerHello();
+    await expect(negotiated).resolves.toEqual({ maxChunkBytes: 65536, maxWaitMs: 20000 });
+  });
+
+  test("info fails with NetworkError when hello is never answered", async () => {
+    const { link } = setup();
+    const negotiated = link.negotiated();
+    const settled = expect(negotiated).rejects.toMatchObject({ name: "NetworkError" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settled;
+  });
+});

@@ -8,7 +8,7 @@ import SafariServices
 private let log = Logger(subsystem: "io.burns.WebSerialExtension", category: "relay")
 
 /// Upper bound on what is forwarded; the app enforces its own, smaller limit.
-private let maxForwardBytes = 128 * 1024 * 1024
+private let maxForwardBytes = 32 * 1024 * 1024
 private let retryDelay: DispatchTimeInterval = .milliseconds(250)
 
 // NSXPCConnection is thread-safe but not Sendable; `current` is only touched under `lock`.
@@ -85,7 +85,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
 
         guard let message, JSONSerialization.isValidJSONObject(message),
-              let data = try? JSONSerialization.data(withJSONObject: message)
+              // Escaped slashes would grow base64 payloads past the app's size cap (up to 2x for 0xFF data).
+              let data = try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes])
         else {
             fail("message is not a JSON object")
             return
@@ -94,9 +95,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             fail("message too large")
             return
         }
+        let started = DispatchTime.now()
+        log.info("request \(id ?? 0) in: \(data.count) bytes")
         AppConnection.shared.send(data) { result in
             switch result {
             case let .success(replyData):
+                let ms = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+                log.info("request \(id ?? 0) out: \(replyData.count) bytes after \(ms) ms")
                 guard let reply = try? JSONSerialization.jsonObject(with: replyData) else {
                     fail("app reply is not JSON")
                     return

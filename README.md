@@ -43,7 +43,7 @@ make test         # extension unit tests + SerialCore tests
 make build-unsigned  # CI-style build without code signing
 ```
 
-To run in Safari: set your team ID in `app/Config/Local.xcconfig` (copy the `.template`), build, launch WebSerial.app once, then enable the extension in Safari → Settings → Extensions. Unsigned/dev builds need Safari's Develop → Allow Unsigned Extensions.
+To run in Safari: set your team ID and a Developer ID identity in `app/Config/Local.xcconfig` (copy the `.template`), store notarization credentials with `xcrun notarytool store-credentials`, then run `make install` (`NOTARY_PROFILE=<profile>` if yours differs from the Makefile default). It builds a Release app, notarizes and staples it, re-registers the appex with `pluginkit`, and relaunches Safari. Launch WebSerial.app once so it registers its launchd agent, then enable the extension in Safari → Settings → Extensions. Every build Safari loads is notarized; the project does not use Safari's "Allow Unsigned Extensions". `WEBSERIAL_DEV=1 make install` builds the extension with `window.__webserialDev` hooks for driving the bridge from a page.
 
 ## Layout
 

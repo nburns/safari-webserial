@@ -55,23 +55,30 @@ export class NativeLink {
   }
 
   negotiated(): Promise<Negotiated> {
-    return this.ready().negotiated;
+    return this.withRetries("hello", () => this.ready().negotiated);
   }
 
-  async request<T extends NativeType>(type: T, body: NativeBody<T>, origin: string | null): Promise<NativeResult<T>> {
-    for (let attempt = 1; ; attempt++) {
+  request<T extends NativeType>(type: T, body: NativeBody<T>, origin: string | null): Promise<NativeResult<T>> {
+    return this.withRetries(type, async () => {
+      const conn = this.ready();
+      await conn.negotiated;
+      await this.opts.bucket.take();
+      return (await this.send(conn, type, body, origin)) as NativeResult<T>;
+    });
+  }
+
+  /** Runs `attempt` until it succeeds, fails definitively, or exhausts MAX_ATTEMPTS lost tries. */
+  private async withRetries<R>(label: string, attempt: () => Promise<R>): Promise<R> {
+    for (let n = 1; ; n++) {
       try {
-        const conn = this.ready();
-        await conn.negotiated;
-        await this.opts.bucket.take();
-        return (await this.send(conn, type, body, origin)) as NativeResult<T>;
+        return await attempt();
       } catch (err) {
         if (!(err instanceof Retryable)) throw err;
-        if (attempt >= MAX_ATTEMPTS) {
-          throw new BridgeError("NetworkError", `native request ${type} failed after ${attempt} attempts: ${err.message}`);
+        if (n >= MAX_ATTEMPTS) {
+          throw new BridgeError("NetworkError", `native request ${label} failed after ${n} attempts: ${err.message}`);
         }
-        this.log(`retrying ${type} (attempt ${attempt} failed: ${err.message})`);
-        await new Promise((r) => setTimeout(r, RETRY_BACKOFF_MS * attempt));
+        this.log(`retrying ${label} (attempt ${n} failed: ${err.message})`);
+        await new Promise((r) => setTimeout(r, RETRY_BACKOFF_MS * n));
       }
     }
   }

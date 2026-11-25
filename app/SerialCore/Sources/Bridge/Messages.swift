@@ -3,8 +3,8 @@ import Foundation
 /// Bridge protocol v1 (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
     public static let version = 1
-    /// Hard cap on any `data` field, matching MAX_DATA_BYTES in the extension.
-    public static let maxDataBytes = 64 * 1024 * 1024
+    /// Hard cap on any `data` field, matching MAX_DATA_BYTES in the extension (ADR 0007).
+    public static let maxDataBytes = 16 * 1024 * 1024
     public static let maxWaitMs = 120_000
     /// Raw request size cap, checked before parsing: largest base64 payload plus envelope slack.
     public static let maxRequestBytes = (maxDataBytes + 2) / 3 * 4 + 64 * 1024
@@ -45,6 +45,15 @@ public struct StreamID: Hashable, Sendable, CustomStringConvertible {
 }
 
 public enum Request: Equatable, Sendable {
+    /// The page origin behind the request; nil for the background's own hello.
+    public var origin: String? {
+        switch self {
+        case .hello: nil
+        case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
+        case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _): origin
+        }
+    }
+
     case hello(maxChunkBytes: Int)
     case echo(origin: String, data: Data)
     case loopbackOpen(origin: String, stream: StreamID)
@@ -151,13 +160,31 @@ extension Reply {
         case let .error(id, error):
             object["id"] = id
             object["type"] = "error"
-            object["error"] = ["name": error.name.rawValue, "message": error.message]
+            // Messages can quote attacker-chosen field names; the extension rejects messages over 1000 chars.
+            object["error"] = ["name": error.name.rawValue, "message": String(error.message.prefix(500))]
         }
         do {
-            return try JSONSerialization.data(withJSONObject: object)
+            // Escaped slashes would double the size of base64 data in the worst case, and Safari drops
+            // oversized replies silently (ADR 0007).
+            return try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
         } catch {
             // Bodies are built from strings and integers only; failing here is a programming error.
             preconditionFailure("unencodable reply: \(error)")
         }
+    }
+}
+
+public enum Origin {
+    /// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy for the http(s) origins the
+    /// schema admits. The background checks this too; the app does not rely on it (ADR 0002).
+    public static func isPotentiallyTrustworthy(_ origin: String) -> Bool {
+        guard let url = URL(string: origin), let scheme = url.scheme, let host = url.host(percentEncoded: false) else {
+            return false
+        }
+        if scheme == "https" { return true }
+        guard scheme == "http" else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "[::1]" { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        return octets.count == 4 && octets[0] == "127" && octets.allSatisfy { UInt8($0) != nil }
     }
 }

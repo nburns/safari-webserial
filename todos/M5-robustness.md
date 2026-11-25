@@ -7,3 +7,4 @@
 - [ ] Protocol fuzzing on the native side (extension input is untrusted)
 - [ ] Kill-and-reconnect test matrix (kill each process at each lifecycle stage)
 - [ ] 1200-baud Arduino touch reset works (open/close timing)
+- [ ] Per-origin fair quotas (open streams, calls in flight, share of the native rate budget) so one origin, or a set of subdomains, cannot starve others; today's caps are global (M1 review)

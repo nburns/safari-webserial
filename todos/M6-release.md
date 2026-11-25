@@ -5,3 +5,4 @@
 - [ ] Notarized DMG; GitHub Actions release workflow (tag → signed, notarized, stapled artifact)
 - [ ] README: install guide with chooser screenshots, troubleshooting
 - [ ] CONTRIBUTING.md finalized; cut v0.1.0
+- [ ] Release pipeline asserts the shipped `polyfill.js` has no dev hooks (`__webserialDev` absent; built without `WEBSERIAL_DEV`)
