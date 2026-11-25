@@ -57,8 +57,17 @@ struct PosixTerminal: TerminalControl {
 
     func setAttributes(_ attributes: termios) throws(SerialError) {
         var attributes = attributes
-        guard tcsetattr(fd, TCSANOW, &attributes) == 0 else { throw .posix("tcsetattr") }
+        // The CP210x driver sometimes refuses the first tcsetattr after a port was closed at a custom speed
+        // (about 1 in 500 opens, EINVAL); the same call succeeds ~10 ms later.
+        for attempt in 1...Self.setAttributeAttempts {
+            if tcsetattr(fd, TCSANOW, &attributes) == 0 { return }
+            guard errno == EINVAL, attempt < Self.setAttributeAttempts else { break }
+            usleep(10_000)
+        }
+        throw .posix("tcsetattr")
     }
+
+    private static let setAttributeAttempts = 4
 
     func setCustomSpeed(_ baudRate: Int) throws(SerialError) {
         var speed = speed_t(baudRate)
