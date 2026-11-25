@@ -4,6 +4,7 @@
 // requirement (ADR 0004). Test tooling; never shipped.
 //
 //   bridge-client <service> hello
+//   bridge-client <service> raw <type> <origin or -> <json body>
 //   bridge-client <service> grant <origin> <device-substring> [remember]   prints the port handle
 //   bridge-client <service> revoke-origin <origin>
 //   bridge-client <service> hold <origin> <port> <seconds>                  opens, exchanges with the REPL, closes
@@ -618,6 +619,28 @@ do {
         print(await link.send("hello", origin: nil, ["maxChunkBytes": 1 << 20]))
     case "grant":
         print(try await grant(link, origin: a[0], device: a[1], remember: a.count > 2 && a[2] == "remember"))
+    case "raw":
+        let body = (try? JSONSerialization.jsonObject(with: Data(a[2].utf8))) as? [String: Any] ?? [:]
+        print(await link.send(a[0], origin: a[1] == "-" ? nil : a[1], body))
+    case "inflight":
+        // How many more held requests the site accepts (its in-flight quota is 128): occupies them for ~2 s.
+        let first = await link.send("serial.watch", origin: a[0], ["known": [], "waitMs": 0])
+        let ports = (first.body?["ports"] as? [[String: Any]] ?? []).map { $0.filter { $0.key != "info" } }
+        let knownJSON = try JSONSerialization.data(withJSONObject: ports)
+        let service = link.service
+        let origin = a[0]
+        let replies = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<140 {
+                group.addTask {
+                    let known = (try? JSONSerialization.jsonObject(with: knownJSON)) as? [[String: Any]] ?? []
+                    return await Link(service: service).send("serial.watch", origin: origin, ["known": known, "waitMs": 2000]).error.map { "\($0)" } ?? "held"
+                }
+            }
+            var all: [String] = []
+            for await r in group { all.append(r) }
+            return all
+        }
+        print("accepted \(replies.filter { $0 == "held" }.count) of 140; refused \(replies.filter { $0 != "held" }.count) \(Set(replies.filter { $0 != "held" }))")
     case "revoke-origin":
         let grants = (await link.send("ui.state", origin: nil, [:])).body?["grants"] as? [[String: Any]] ?? []
         for g in grants where g["origin"] as? String == a[0] { _ = await link.send("ui.revoke", origin: nil, ["port": g["port"] as? String ?? ""]) }

@@ -70,16 +70,27 @@ Combinations not run individually, with the reason each is covered:
 
 ### Exclusive access across browsers
 
-Safari Technology Preview is not installed on the test machine. A second signed XPC client (`scripts/bridge-client`) stands in for a second browser's appex, and it is a separate pid, so a separate `ClientID`.
+Tested with Safari 27 and Safari Technology Preview on one CP2102, using two origins (`localhost:8765` and `127.0.0.1:8765`) that each hold a grant.
+- Both browsers load the same extension: there is one pluginkit appex registration, and STP has its own enable switch.
+- Grants live in the app per origin, so a grant made in one browser applies in the other. That matches the model: the user grants a site, not a browser.
+- STP was driven by a harness page that runs itself and posts its result (`test-harness/exclusive.html`), because STP's "Allow JavaScript from Apple Events" is off.
 
-Results on the CP2102:
-- Another origin opening a port that one origin holds gets `NetworkError` ("already open"), as Chrome reports `EBUSY`.
-- The same origin from the second client gets `InvalidStateError`, because the grant already has an open port.
-- A non-browser program holding the device with `TIOCEXCL` gives `NetworkError`.
-- After the holder closes, both reopen at once.
+| Holder | Opener | Result at the opener |
+| --- | --- | --- |
+| Safari, `localhost` | STP, `127.0.0.1` (other origin) | `NetworkError` "/dev/cu.usbserial-0001 is already open" (`EBUSY`), 4 ms |
+| Safari, `localhost` | STP, `localhost` (same origin, same grant) | `NetworkError` "port is already open" (the app's `InvalidStateError`, which `open()` reports as `NetworkError`), 3 ms |
+| STP, `127.0.0.1`, REPL running (65 exchanges in 20 s) | Safari, `localhost` | `NetworkError` "…is already open" |
+| STP, `127.0.0.1` | Safari, `127.0.0.1` | `NetworkError` "port is already open" |
+| none (after the holder closed) | Safari, both origins | opened and closed at once |
+
+- In each case the holder's conversation carried on undisturbed, and nothing was left holding the device.
+- Earlier, a second signed XPC client (`scripts/bridge-client`) stood in for the second browser, with the same results.
+- A non-browser program holding the device with `TIOCEXCL` also gives `NetworkError`.
 - In the PTY suite, 20 racing opens produce exactly one winner and no deadlock.
 
-The real two-browser case differs only in which process sends the XPC message.
+Two traps met while running this:
+- **Session restore reruns harness pages.** STP's session restore reloaded old `?auto` harness tabs, which reran and contended for the port. Auto-run now requires a launch timestamp under 30 s old.
+- **The in-flight quota is fatal to sibling tabs.** When a site exceeds its 128-request quota, the refused request fails as `InvalidStateError`. If that request was a sibling tab's read, its stream ends. Other sites are unaffected, as the quota intends. Making that refusal retryable backpressure rather than a fatal error is follow-up work.
 
 ### Per-site quotas (native)
 
@@ -211,7 +222,9 @@ The CP2102 cannot show this, because it does not re-enumerate.
 - Test tooling:
   - `scripts/bridge-client.sh` builds a signed stand-in appex. It shares its build with `xpc-peer-test.sh` through `scripts/lib/appex-client.sh` and needs the installed app.
   - The dev-only `probe` and `ballast` hooks exist only in `WEBSERIAL_DEV=1` builds. Release bundles drop them (esbuild `minifySyntax` eliminates the `__WEBSERIAL_DEV__` branches).
-- Still manual:
-  - a physical unplug mid-transfer in Safari (the PTY suite covers the mechanism; the hardware run is requested of the user);
-  - a real two-browser run with Safari Technology Preview;
-  - the real-Arduino touch-reset checks above.
+- Physical unplug mid-transfer in Safari, CP2102 (2026-11-25):
+  - the page got the `disconnect` event and the fatal `NetworkError` "device disconnected" in the same millisecond, 0.7 s after the last byte;
+  - the agent (the same process throughout) then held no descriptor for the device, 23 in all, its idle count;
+  - another origin could open the replugged device at once.
+- A lost port stays open in the app until its page closes it, so the same origin cannot reopen it from another tab meanwhile. That is the spec's model: the page must `close()`. A page that never closes keeps the grant busy, because its keepalives also keep the idle sweep away. The device itself is free.
+- Still manual: the real-Arduino touch-reset checks above.

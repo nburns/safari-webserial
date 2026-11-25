@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Exclusive-access check</title>
+<pre id="log"></pre>
+<script>
+// Two-browser exclusive-access check (ADR 0013), test tooling: with ?auto, opens this origin's granted port,
+// optionally holds it (?hold=<seconds>, talking to the board), and POSTs what happened to /results as
+// exclusive-<label>. Needs no JavaScript-from-Apple-Events, so it runs in a browser nobody scripts.
+const params = new URLSearchParams(location.search);
+const label = params.get("label") ?? "run";
+const out = document.getElementById("log");
+const log = (line) => (out.textContent += line + "\n");
+
+async function report(result) {
+  const res = await fetch("/results", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ test: `/exclusive-${label}`, browser: navigator.userAgent, origin: location.origin, ...result }),
+  });
+  if (!res.ok) log(`result upload failed: ${res.status}`);
+}
+
+async function run() {
+  const result = { at: new Date().toISOString() };
+  try {
+    if (navigator.serial === undefined) throw Object.assign(new Error("navigator.serial missing"), { name: "Missing" });
+    let ports;
+    result.getPortsTries = [];
+    for (let i = 0; i < 4 && ports === undefined; i++) {
+      const t = performance.now();
+      try {
+        ports = await navigator.serial.getPorts();
+        result.getPortsTries.push(`ok ${Math.round(performance.now() - t)} ms`);
+      } catch (err) {
+        result.getPortsTries.push(`${err.name}: ${err.message} after ${Math.round(performance.now() - t)} ms`);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    if (ports === undefined) throw Object.assign(new Error("getPorts kept failing"), { name: "GetPorts" });
+    result.ports = ports.length;
+    const port = ports[0];
+    if (port === undefined) throw Object.assign(new Error("no granted port"), { name: "NoGrant" });
+    const t0 = performance.now();
+    try {
+      await port.open({ baudRate: 115200 });
+      result.open = "opened";
+    } catch (err) {
+      result.open = `${err.name}: ${err.message}`;
+    }
+    result.openMs = Math.round(performance.now() - t0);
+    const hold = Number(params.get("hold") ?? 0);
+    if (result.open === "opened" && hold > 0) {
+      await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+      const reader = port.readable.getReader();
+      const writer = port.writable.getWriter();
+      let text = "";
+      const end = performance.now() + hold * 1000;
+      const reading = (async () => {
+        const dec = new TextDecoder();
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += dec.decode(value);
+        }
+      })().catch(() => undefined);
+      while (performance.now() < end) {
+        await writer.write(new TextEncoder().encode("1+1\r\n"));
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      await reader.cancel();
+      await reading;
+      reader.releaseLock();
+      writer.releaseLock();
+      result.prompts = (text.match(/>>> /g) ?? []).length;
+    }
+    if (result.open === "opened") {
+      await port.close();
+      result.closed = true;
+    }
+  } catch (err) {
+    result.error = `${err.name}: ${err.message}`;
+  }
+  log(JSON.stringify(result));
+  await report(result);
+}
+
+// ?t=<epoch ms> when launched: a tab the browser restores later (session restore re-runs ?auto pages) stays idle.
+const fresh = params.has("t") && Math.abs(Date.now() - Number(params.get("t"))) < 30_000;
+if (params.has("auto") && fresh) void run();
+else if (params.has("auto")) log("stale ?auto link (restored tab); not running");
+</script>
