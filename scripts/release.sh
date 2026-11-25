@@ -32,6 +32,31 @@ json_version() {
   plutil -extract version raw -o - -- "$1" || { echo "error: no version in $1" >&2; exit 1; }
 }
 
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# Every WebSerial.app this script creates (build product, DMG staging copy, mounted image) gets registered with
+# LaunchServices, and Safari may then load the extension or launch the agent from it instead of the installed
+# app. Each is unregistered as soon as it exists and again on the way out; only the DMG is the product.
+BUNDLES=()
+MOUNT=""
+forget() {
+  BUNDLES+=("$1")
+  "$LSREGISTER" -u "$1" || echo "warning: could not unregister $1" >&2
+}
+finish() {
+  local b
+  for b in ${BUNDLES[@]+"${BUNDLES[@]}"}; do
+    if [ -d "$b" ]; then
+      "$LSREGISTER" -u "$b" || echo "warning: could not unregister $b" >&2
+    fi
+  done
+  if [ -n "$MOUNT" ]; then
+    hdiutil detach -quiet "$MOUNT" || echo "warning: could not detach $MOUNT" >&2
+    rmdir -- "$MOUNT" || echo "warning: could not remove $MOUNT" >&2
+  fi
+  rm -rf -- "$DERIVED" "$OUT/dmg-root"
+}
+trap finish EXIT
+
 echo "==> Clean output: $OUT"
 rm -rf -- "$OUT"
 mkdir -p -- "$OUT"
@@ -42,6 +67,7 @@ make generate
 
 echo "==> Release app build"
 make release-app DERIVED_DATA="$DERIVED"
+forget "$APP"
 
 VERSION="$(plist_version "$APP/Contents/Info.plist")"
 for other in \
@@ -79,9 +105,9 @@ STAGE="$OUT/dmg-root"
 DMG="$OUT/WebSerial-$VERSION.dmg"
 mkdir -p -- "$STAGE"
 ditto -- "$APP" "$STAGE/WebSerial.app"
+forget "$STAGE/WebSerial.app"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "$VOLNAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$DMG"
-rm -rf -- "$STAGE"
 codesign --sign "$IDENTITY" --timestamp -- "$DMG"
 
 echo "==> Notarize disk image"
@@ -89,12 +115,8 @@ echo "==> Notarize disk image"
 
 echo "==> Verify the image as a user would receive it"
 MOUNT="$(mktemp -d)"
-cleanup_mount() {
-  hdiutil detach -quiet "$MOUNT" || echo "warning: could not detach $MOUNT" >&2
-  rmdir -- "$MOUNT" || echo "warning: could not remove $MOUNT" >&2
-}
-trap cleanup_mount EXIT
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG" > /dev/null
+forget "$MOUNT/WebSerial.app"
 codesign --verify --deep --strict -- "$MOUNT/WebSerial.app"
 xcrun stapler validate "$MOUNT/WebSerial.app"
 spctl --assess -vv --type execute -- "$MOUNT/WebSerial.app"
