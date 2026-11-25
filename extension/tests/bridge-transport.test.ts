@@ -236,6 +236,25 @@ describe("BridgeTransport", () => {
     await port.close();
   });
 
+  it("sends one write larger than bufferSize as one message (an esptool flash block)", async () => {
+    const app = new FakeApp();
+    app.grants.set(PORT, { info: { usbVendorId: 0x10c4, usbProductId: 0xea60 }, epoch: 0, connected: true });
+    const serial = createSerial({ transport: new BridgeTransport(app), isDetached: () => false });
+    const [port] = await serial.getPorts();
+    if (port === undefined) throw new Error("no port");
+    // esptool-js opens with the default bufferSize (255), so the sink copies the block 255 bytes at a time.
+    await port.open({ baudRate: 921600 });
+    const writer = (port.writable as WritableStream<Uint8Array>).getWriter();
+    const block = Uint8Array.from({ length: 16_540 }, (_, i) => i & 0xff);
+    const before = app.calls.length;
+    await writer.write(block);
+    await writer.close();
+    const writes = app.calls.slice(before).filter((c) => c.type === "stream.write" && (c.body as { data: string }).data !== "");
+    expect(writes.length).toBe(1);
+    expect(app.tx).toEqual([...block]);
+    await port.close();
+  });
+
   it("abort flushes output past everything the page queued", async () => {
     const app = new FakeApp();
     const { port } = await openPort(app);

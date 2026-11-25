@@ -72,6 +72,27 @@ function isReceiveError(err: BridgeError): boolean {
   return (RECEIVE_ERROR_NAMES as readonly string[]).includes(err.errorName);
 }
 
+/**
+ * Runs `fn` in a later task, once the current task's microtasks are done. A sink copies a large chunk one
+ * bufferSize slice at a time (255 bytes by default); starting the pump at the first slice sends it alone and
+ * makes the rest wait a whole write round trip, attached read hold included (M6 perf pass: +150 ms per esptool
+ * flash block). A MessageChannel task, unlike setTimeout, is not throttled in background tabs.
+ */
+const nextTask: (fn: () => void) => void = (() => {
+  let channel: MessageChannel | null = null;
+  const queue: (() => void)[] = [];
+  return (fn) => {
+    if (channel === null) {
+      channel = new MessageChannel();
+      channel.port1.onmessage = () => queue.shift()?.();
+      // Node (unit tests) would otherwise keep the process alive for the open port.
+      (channel.port1 as { unref?: () => void }).unref?.();
+    }
+    queue.push(fn);
+    channel.port2.postMessage(null);
+  };
+})();
+
 const aborted = (): BridgeError => new BridgeError("AbortError", "The operation was aborted.");
 
 /** One waiter list; `wait` resolves at the next `wake` or when `signal` aborts. */
@@ -239,6 +260,7 @@ class BridgeConnection implements PortConnection {
   private out = new OutboundBytes();
   private txGeneration = 0;
   private txPumping = false;
+  private txScheduled = false;
   private txFlushing = false;
   private txFailure: BridgeError | null = null;
   private readonly txChanged = new Signal();
@@ -409,6 +431,16 @@ class BridgeConnection implements PortConnection {
 
   // Transmit.
 
+  /** Starts the pump after the producer has queued everything it writes in this task (see nextTask). */
+  private scheduleTxPump(): void {
+    if (this.txPumping || this.txScheduled) return;
+    this.txScheduled = true;
+    nextTask(() => {
+      this.txScheduled = false;
+      void this.txPump();
+    });
+  }
+
   private async txPump(): Promise<void> {
     if (this.txPumping) return;
     this.txPumping = true;
@@ -481,7 +513,7 @@ class BridgeConnection implements PortConnection {
     if (this.closed) throw new BridgeError("InvalidStateError", "The port is closed.");
     const out = this.out;
     out.push(bytes);
-    void this.txPump();
+    this.scheduleTxPump();
     // Spec: a write may resolve once its chunk is stored for coalescing. Up to `staging` bytes may wait here.
     await this.untilTx(() => this.out !== out || out.queued <= this.staging, signal);
   }

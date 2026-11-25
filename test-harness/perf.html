@@ -1,0 +1,199 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bridge performance</title>
+<style>
+  body { font: 13px ui-monospace, monospace; margin: 16px; }
+  #log { white-space: pre-wrap; }
+</style>
+<h1>End-to-end bridge performance (M6)</h1>
+<p>Needs a WEBSERIAL_DEV=1 build (bridge echo and loopback hooks). The device section uses a port this origin was
+granted (Grant button, or a remembered grant) with a MicroPython board at 115200 baud. ?auto&amp;t=&lt;epoch ms&gt; runs it and
+POSTs results/perf-&lt;label&gt;.json.</p>
+<button id="grant" autofocus>Grant</button> <button id="go">Run</button>
+<div id="log"></div>
+<script>
+const params = new URLSearchParams(location.search);
+const label = params.get("label") ?? "run";
+const sections = new Set((params.get("only") ?? "echo,loopback,device").split(","));
+const out = document.getElementById("log");
+const log = (line) => (out.textContent += line + "\n");
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function stats(samples) {
+  const s = [...samples].sort((a, b) => a - b);
+  const at = (p) => +s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))].toFixed(1);
+  return { n: s.length, min: +s[0].toFixed(1), p50: at(50), p90: at(90), p99: at(99), max: +s[s.length - 1].toFixed(1) };
+}
+
+async function echoSeries(size, n) {
+  const ms = [];
+  let bad = 0;
+  for (let i = 0; i < n; i++) {
+    const r = await window.__webserialDev.echo(size);
+    if (!r.ok) bad++;
+    ms.push(r.ms);
+  }
+  return { size, bad, ...stats(ms) };
+}
+
+/** Bytes from the device accumulate here; `until` waits for a predicate over the received text. */
+function deviceReader(port) {
+  const reader = port.readable.getReader();
+  const state = { text: "", bytes: 0, waiters: [] };
+  const pump = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      state.bytes += value.length;
+      state.text += dec.decode(value, { stream: true });
+      if (state.text.length > 1 << 20) state.text = state.text.slice(-4096);
+      for (const w of [...state.waiters]) if (w.test(state)) { state.waiters.splice(state.waiters.indexOf(w), 1); w.resolve(performance.now()); }
+    }
+  })().catch(() => undefined);
+  return {
+    state,
+    until(test, ms = 10_000) {
+      if (test(state)) return Promise.resolve(performance.now());
+      return new Promise((resolve, reject) => {
+        const w = { test, resolve };
+        state.waiters.push(w);
+        setTimeout(() => reject(new Error(`timeout waiting; tail: ${JSON.stringify(state.text.slice(-80))}`)), ms);
+      });
+    },
+    async stop() {
+      await reader.cancel();
+      await pump;
+      reader.releaseLock();
+    },
+  };
+}
+
+async function device() {
+  const [port] = await navigator.serial.getPorts();
+  if (port === undefined) throw new Error("no granted port (click Grant first)");
+  const res = {};
+  await port.open({ baudRate: 115200, bufferSize: 1 << 16 });
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  const rd = deviceReader(port);
+  const writer = port.writable.getWriter();
+  const send = (s) => writer.write(enc.encode(s));
+  try {
+    // Leave any half-typed line, then sync on a fresh prompt.
+    await send("\x03\x03\r\n");
+    await rd.until((s) => s.text.endsWith(">>> "), 5000);
+    await sleep(200);
+
+    // One typed character to its echo: the smallest command/response exchange.
+    const rtt = [];
+    for (let i = 0; i < 60; i++) {
+      const ch = "abcdefghij"[i % 10];
+      const mark = rd.state.bytes;
+      const t0 = performance.now();
+      await send(ch);
+      const t1 = await rd.until((s) => s.bytes > mark && s.text.endsWith(ch));
+      rtt.push(t1 - t0);
+    }
+    await send("\x03");
+    await rd.until((s) => s.text.endsWith(">>> "));
+    res.charEchoMs = stats(rtt);
+
+    // A short command and its full reply (prompt included), the shape of a REPL session.
+    const cmd = [];
+    for (let i = 0; i < 30; i++) {
+      const t0 = performance.now();
+      const mark = rd.state.bytes;
+      await send(`${i}+1\r`);
+      await rd.until((s) => s.bytes > mark && s.text.endsWith(`\r\n${i + 1}\r\n>>> `));
+      cmd.push(performance.now() - t0);
+    }
+    res.commandMs = stats(cmd);
+
+    // Device -> page bulk: the board prints N bytes; wire time at 115200 8N1 is N / 11520 s.
+    for (const n of [4096, 32768]) {
+      const t0 = performance.now();
+      const mark = rd.state.bytes;
+      await send(`print('x'*${n})\r`);
+      await rd.until((s) => s.bytes - mark >= n && s.text.endsWith(">>> "), 30_000);
+      const secs = (performance.now() - t0) / 1000;
+      res[`print${n}`] = { secs: +secs.toFixed(3), Bps: Math.round(n / secs), wireSecs: +(n / 11520).toFixed(3) };
+    }
+
+    // Page -> device bulk: the board reads N bytes from stdin and prints how many it got.
+    for (const n of [4096, 32768]) {
+      const mark = rd.state.bytes;
+      await send(`import sys;b=sys.stdin.buffer.read(${n});print('got',len(b))\r`);
+      await rd.until((s) => s.bytes > mark && s.text.includes("print('got',len(b))\r\n"), 5000).catch(() => undefined);
+      await sleep(100);
+      const t0 = performance.now();
+      const payload = new Uint8Array(n).fill(0x41);
+      await writer.write(payload);
+      const tw = performance.now();
+      await rd.until((s) => s.text.includes(`got ${n}\r\n>>> `), 30_000);
+      const secs = (performance.now() - t0) / 1000;
+      res[`write${n}`] = { secs: +secs.toFixed(3), writeResolvedSecs: +((tw - t0) / 1000).toFixed(3), Bps: Math.round(n / secs), wireSecs: +(n / 11520).toFixed(3) };
+      rd.state.text = rd.state.text.slice(-64);
+    }
+  } finally {
+    writer.releaseLock();
+    await rd.stop();
+    await port.close();
+  }
+  return res;
+}
+
+async function run() {
+  const result = { label, at: new Date().toISOString(), ua: navigator.userAgent };
+  try {
+    // The dev hooks appear once the content script's channel arrives, just after document_start.
+    for (let i = 0; i < 50 && window.__webserialDev === undefined; i++) await sleep(100);
+    if (window.__webserialDev === undefined) throw new Error("no __webserialDev: not a WEBSERIAL_DEV=1 build");
+    result.buildId = window.__webserialDev.buildId;
+    if (sections.has("echo")) {
+      log("echo...");
+      result.echo64 = await echoSeries(64, 100);
+      result.echo4k = await echoSeries(4096, 100);
+      result.echo64k = await echoSeries(65536, 100);
+      log(JSON.stringify({ echo64: result.echo64, echo4k: result.echo4k, echo64k: result.echo64k }));
+    }
+    if (sections.has("loopback")) {
+      log("loopback...");
+      const strip = ({ total, ok, secs, MBps, messagesPerSec }) => ({ total, ok, secs, MBps, messagesPerSec });
+      result.loopback4k = strip(await window.__webserialDev.loopback(4 << 20, 4096));
+      result.loopback64k = strip(await window.__webserialDev.loopback(4 << 20, 65536));
+      const t = await window.__webserialDev.trickle(16, 10, 5000);
+      result.trickle = { offeredBytesPerSec: t.offeredBytesPerSec, messagesPerSec: t.messagesPerSec, avgWriteChunk: t.avgWriteChunk, avgReadChunk: t.avgReadChunk };
+      log(JSON.stringify({ loopback4k: result.loopback4k, loopback64k: result.loopback64k, trickle: result.trickle }));
+    }
+    if (sections.has("device")) {
+      log("device...");
+      result.device = await device();
+      log(JSON.stringify(result.device, null, 1));
+    }
+  } catch (err) {
+    result.error = `${err.name}: ${err.message}`;
+  }
+  log(JSON.stringify(result));
+  const res = await fetch("/results", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ test: `/perf-${label}`, ...result }),
+  });
+  if (!res.ok) log(`result upload failed: ${res.status}`);
+  log("DONE");
+}
+
+document.getElementById("grant").onclick = async () => {
+  try {
+    const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x10c4 }] });
+    log(`granted ${JSON.stringify(port.getInfo())}`);
+  } catch (err) {
+    log(`requestPort: ${err.name}: ${err.message}`);
+  }
+};
+document.getElementById("go").onclick = () => void run();
+const fresh = params.has("t") && Math.abs(Date.now() - Number(params.get("t"))) < 30_000;
+if (params.has("auto") && fresh) void run();
+else if (params.has("auto")) log("stale ?auto link (restored tab); not running");
+</script>

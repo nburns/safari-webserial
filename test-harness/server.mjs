@@ -143,6 +143,7 @@ const server = createServer((req, res) => {
       return send(res, 200, TYPES[".html"], readFileSync(join(here, "esptool.html")));
     }
   }
+  if (pathname === "/perf") return send(res, 200, TYPES[".html"], readFileSync(join(here, "perf.html")));
   if (pathname === "/exclusive") return send(res, 200, TYPES[".html"], readFileSync(join(here, "exclusive.html")));
   if (pathname === "/resources/testharnessreport.js") {
     return send(res, 200, TYPES[".js"], readFileSync(join(upstream, "resources/testharnessreport.js"), "utf8") + REPORT);
