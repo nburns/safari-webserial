@@ -73,17 +73,23 @@ enum AgentService {
     /// Digest of the launchd plist last registered; launchd keeps the plist it was given at registration.
     private static let registeredPlistKey = "WSRegisteredAgentPlistSHA256"
 
-    /// Registers the agent, or re-registers it when the bundled plist changed since it was registered: launchd
-    /// keeps using the old job definition until then (SMAppService.h). A user who turned the agent off
-    /// (requiresApproval) is left alone.
+    /// Bundle the agent was last registered from. launchd keeps launching the agent from the bundle that
+    /// registered it, even after that copy is replaced by one elsewhere (a build folder, then /Applications).
+    private static let registeredBundlePathKey = "WSRegisteredAgentBundlePath"
+
+    /// Registers the agent, or re-registers it when the bundled plist changed since it was registered (launchd
+    /// keeps using the old job definition until then, SMAppService.h) or when this copy of the app is not the
+    /// one that registered it. A user who turned the agent off (requiresApproval) is left alone.
     static func registerIfNeeded() {
         let agent = service
         let digest = bundledPlistDigest()
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
         switch agent.status {
         case .notRegistered, .notFound:
             break
-        case .enabled where digest != nil && UserDefaults.standard.string(forKey: registeredPlistKey) != digest:
-            log.notice("launch agent plist changed; re-registering")
+        case .enabled where digest != nil && (UserDefaults.standard.string(forKey: registeredPlistKey) != digest
+            || UserDefaults.standard.string(forKey: registeredBundlePathKey) != bundlePath):
+            log.notice("launch agent plist or app location changed; re-registering from \(bundlePath, privacy: .public)")
             do {
                 try agent.unregister()
             } catch {
@@ -96,6 +102,7 @@ enum AgentService {
         do {
             try agent.register()
             UserDefaults.standard.set(digest, forKey: registeredPlistKey)
+            UserDefaults.standard.set(bundlePath, forKey: registeredBundlePathKey)
         } catch {
             log.error("launch agent registration failed: \(String(describing: error), privacy: .public)")
         }
