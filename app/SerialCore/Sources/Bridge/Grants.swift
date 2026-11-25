@@ -159,12 +159,6 @@ public final class GrantStore: @unchecked Sendable {
         }
     }
 
-    public func revokeAll(origin: String) throws {
-        try mutate(rollbackOnSaveFailure: false) {
-            grantsByID = grantsByID.filter { $0.value.origin != origin }
-        }
-    }
-
     /// Ends every session grant (app or Safari session over).
     public func clearSessionGrants() {
         // Session grants are not on disk, so this cannot fail to save.

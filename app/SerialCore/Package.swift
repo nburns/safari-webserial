@@ -11,7 +11,7 @@ let package = Package(
     targets: [
         .target(name: "SerialCore"),
         // Bridge protocol, native side: strict validation, grants, chooser core and port serving
-        // (docs/protocol.md, ADR 0009). UI-free; the app supplies the chooser window.
+        // (docs/protocol.md, ADR 0009, ADR 0011). UI-free: the chooser and management UI are the extension popup.
         .target(name: "Bridge", dependencies: ["SerialCore"]),
         // socat PTY pairs for tests; never linked into the app.
         .target(name: "TestSupport", path: "Sources/TestSupport"),

@@ -5,9 +5,10 @@ import TestSupport
 import Testing
 @testable import Bridge
 
-// M3 security invariants, tested adversarially against the service the XPC listener serves (ADR 0009):
+// Security invariants, tested adversarially against the service the XPC listener serves (ADR 0009, 0011):
 // no device enumeration without a grant, no cross-origin leakage, revocation reaches live connections,
-// insecure origins need an explicit exception, the chooser shows and accepts only filtered devices.
+// insecure origins need an explicit exception, the popup chooser shows and accepts only filtered devices
+// inside a live session, and page requests can never become extension UI requests.
 
 private let originA = "https://a.example"
 private let originB = "https://b.example"
@@ -22,60 +23,41 @@ private func usbDevice(
 
 private func hexID(_ c: Character) -> String { String(repeating: c, count: 32) }
 
-/// A chooser driven by the test: answers with `answer`, records what it was asked, notices cancellation.
-private final class ScriptedChooser: PortChooser, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _requests: [ChooserRequest] = []
-    private var _cancellations = 0
-    private let answer: @Sendable (ChooserRequest) async -> ChooserOutcome
+/// How the test plays the user at the popup chooser. Every action goes through the same `ui.chooser.*` messages
+/// the extension sends, so the native checks behind them are exercised.
+private enum User {
+    /// Picks the first device offered.
+    case picks(GrantLifetime)
+    /// Closes the chooser (Escape, click-away, popup closed).
+    case dismisses
+    /// Never opens the popup.
+    case ignores
+}
 
-    init(_ answer: @escaping @Sendable (ChooserRequest) async -> ChooserOutcome) {
-        self.answer = answer
-    }
-
-    var requests: [ChooserRequest] { lock.withLock { _requests } }
-    var cancellations: Int { lock.withLock { _cancellations } }
-
-    func choose(_ request: ChooserRequest) async -> ChooserOutcome {
-        lock.withLock { _requests.append(request) }
-        return await withTaskCancellationHandler {
-            await answer(request)
-        } onCancel: {
-            lock.withLock { _cancellations += 1 }
-        }
-    }
-
-    /// Picks the first device matching the request.
-    static func picking(_ devices: StaticDevices, lifetime: GrantLifetime = .session) -> ScriptedChooser {
-        ScriptedChooser { request in
-            guard let device = devices.devices.first(where: { $0.matches(request.filters) }) else { return .cancelled }
-            return .selected(device, lifetime)
-        }
-    }
-
-    /// Never answers until cancelled.
-    static func waitingForever() -> ScriptedChooser {
-        ScriptedChooser { _ in
-            while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
-            return .cancelled
-        }
-    }
+private struct OpenedChooser {
+    let session: String
+    let origin: String
+    let devices: [[String: String]]
+    var deviceIDs: [String] { devices.compactMap { $0["device"] } }
 }
 
 private struct Harness {
     let service: BridgeService
     let grants: GrantStore
     let devices: StaticDevices
+    let user: User
 
-    init(chooser: (StaticDevices) -> any PortChooser, devices: [SerialDevice] = [], limits: BridgeService.Limits = Harness.limits()) {
+    init(user: User = .ignores, devices: [SerialDevice] = [], limits: BridgeService.Limits = Harness.limits()) {
         grants = GrantStore(file: nil)
         self.devices = StaticDevices(devices)
-        service = BridgeService(limits: limits, environment: .init(grants: grants, devices: self.devices, chooser: chooser(self.devices)))
+        self.user = user
+        service = BridgeService(limits: limits, environment: .init(grants: grants, devices: self.devices))
     }
 
     static func limits() -> BridgeService.Limits {
         var l = BridgeService.Limits()
         l.maxWaitMs = 2000
+        l.chooserInputGuard = .zero
         return l
     }
 
@@ -83,8 +65,43 @@ private struct Harness {
         await call(service, request(type, id: id, origin: origin, body))
     }
 
+    /// A popup request: never carries an envelope origin.
+    func ui(_ type: String, _ body: [String: Any] = [:]) async -> Decoded {
+        await send(type, origin: nil, body)
+    }
+
+    /// Sends requestPort and lets `user` answer the chooser it opens.
     func requestPort(origin: String = originA, request id: String = hexID("1"), filters: [[String: Any]] = [], waitMs: Int = 1000) async -> Decoded {
-        await send("serial.requestPort", origin: origin, ["request": id, "filters": filters, "waitMs": waitMs])
+        let message = request("serial.requestPort", origin: origin, ["request": id, "filters": filters, "waitMs": waitMs])
+        async let reply = call(service, message)
+        switch user {
+        case .ignores:
+            break
+        case .dismisses:
+            if let chooser = await openChooser(origin) { _ = await ui("ui.chooser.cancel", ["session": chooser.session]) }
+        case let .picks(lifetime):
+            if let chooser = await openChooser(origin), let device = chooser.deviceIDs.first {
+                _ = await select(chooser, device, remember: lifetime == .persistent)
+            }
+        }
+        return await reply
+    }
+
+    /// Opens the popup chooser for `origin`, waiting briefly for its request to arrive.
+    func openChooser(_ origin: String = originA) async -> OpenedChooser? {
+        for _ in 0..<50 {
+            if let body = (await ui("ui.chooser.open", ["origin": origin])).body {
+                return OpenedChooser(
+                    session: body["session"] as! String, origin: body["origin"] as! String,
+                    devices: body["devices"] as! [[String: String]])
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return nil
+    }
+
+    func select(_ chooser: OpenedChooser, _ device: String, remember: Bool = false) async -> Decoded {
+        await ui("ui.chooser.select", ["session": chooser.session, "device": device, "remember": remember])
     }
 
     func ports(origin: String = originA) async -> [[String: Any]] {
@@ -114,7 +131,7 @@ private func peer(_ path: String) async throws -> SerialPort {
 
 @Suite struct NoEnumerationWithoutGrant {
     @Test func freshOriginSeesNoPortsEvenWithDevicesPresent() async {
-        let h = Harness(chooser: { _ in CancellingChooser() }, devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let h = Harness(user: .dismisses, devices: [usbDevice("/dev/cu.x", registryID: 1)])
         #expect(await h.ports().isEmpty)
         // A dismissed chooser grants nothing.
         #expect(await h.requestPort().errorName == "NotFoundError")
@@ -123,7 +140,7 @@ private func peer(_ path: String) async throws -> SerialPort {
     }
 
     @Test func guessedPortHandlesAreRejected() async {
-        let h = Harness(chooser: { _ in CancellingChooser() }, devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
         #expect(await h.open(hexID("0")).errorName == "NotFoundError")
         #expect(await h.send("port.getSignals", ["port": hexID("0")]).errorName == "InvalidStateError")
         #expect(await h.send("port.forget", ["port": hexID("0")]).errorName == nil)
@@ -131,9 +148,12 @@ private func peer(_ path: String) async throws -> SerialPort {
 
     @Test func grantRevealsOnlyHandleAndUSBIDs() async {
         let device = usbDevice("/dev/cu.usbserial-SECRET", registryID: 7, serial: "SERIAL-SECRET")
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [device])
-        let raw = String(decoding: await h.service.handle(request(
-            "serial.requestPort", origin: originA, ["request": hexID("1"), "filters": [], "waitMs": 1000])), as: UTF8.self)
+        let h = Harness(devices: [device])
+        async let rawReply = h.service.handle(request(
+            "serial.requestPort", origin: originA, ["request": hexID("1"), "filters": [], "waitMs": 1000]))
+        let chooser = try! #require(await h.openChooser())
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == nil)
+        let raw = String(decoding: await rawReply, as: UTF8.self)
         #expect(!raw.contains("SECRET"))
         #expect(!raw.contains("/dev/"))
         let reply = try! JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any]
@@ -147,7 +167,7 @@ private func peer(_ path: String) async throws -> SerialPort {
 
     @Test func getPortsOmitsGrantedButUnpluggedDevices() async {
         let device = usbDevice("/dev/cu.x", registryID: 1)
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [device])
+        let h = Harness(user: .picks(.session), devices: [device])
         #expect(granted(await h.requestPort()) != nil)
         h.devices.set([])
         #expect(await h.ports().isEmpty)
@@ -156,36 +176,160 @@ private func peer(_ path: String) async throws -> SerialPort {
         #expect(await h.ports().count == 1)
     }
 
-    @Test func chooserIsAskedWithTheBrowserAssertedOriginAndFilters() async {
-        let chooser = ScriptedChooser { _ in .cancelled }
-        let h = Harness(chooser: { _ in chooser })
-        _ = await h.requestPort(origin: originB, filters: [["usbVendorId": 0x2341, "usbProductId": 0x43]])
-        #expect(chooser.requests == [ChooserRequest(origin: originB, filters: [PortFilter(vendorID: 0x2341, productID: 0x43)])])
-    }
-
-    @Test func filterOutsideChoiceIsNotGranted() async {
-        // A chooser (or a bug in one) returning a device the filters exclude must not produce a grant.
-        let other = usbDevice("/dev/cu.other", registryID: 2, vendor: 0x0403, product: 0x6001)
-        let h = Harness(chooser: { _ in ScriptedChooser { _ in .selected(other, .session) } }, devices: [other])
-        #expect(await h.requestPort(filters: [["usbVendorId": 0x10C4]]).errorName == "NotFoundError")
-        #expect(h.grants.allGrants.isEmpty)
-    }
-
     @Test(arguments: [
         #"[{}]"#, #"[{"usbProductId": 1}]"#, #"[{"usbVendorId": 70000}]"#, #"[{"usbVendorId": 1, "bluetoothServiceClassId": "x"}]"#,
         #"{"usbVendorId": 1}"#,
     ])
     func malformedFiltersAreSchemaErrors(filters: String) async {
-        let h = Harness(chooser: { _ in CancellingChooser() })
+        let h = Harness()
         let parsed = try! JSONSerialization.jsonObject(with: Data(filters.utf8), options: .fragmentsAllowed)
         let reply = await h.send("serial.requestPort", ["request": hexID("1"), "filters": parsed, "waitMs": 0])
         #expect(reply.errorName == "DataError")
     }
 }
 
+/// The popup's requests (ADR 0011): only the extension's own UI may send them, so they never carry a page
+/// origin, and none of them works outside what the user is shown.
+@Suite struct ExtensionUIBoundary {
+    @Test(arguments: [
+        ("ui.state", #"{}"#), ("ui.revoke", #"{"port": "00000000000000000000000000000000"}"#),
+        ("ui.exception.add", #"{"origin": "http://ha.lan"}"#), ("ui.exception.remove", #"{"origin": "http://ha.lan"}"#),
+        ("ui.chooser.open", #"{"origin": "https://a.example"}"#), ("ui.chooser.poll", #"{"session": "00000000000000000000000000000000"}"#),
+        ("ui.chooser.cancel", #"{"session": "00000000000000000000000000000000"}"#),
+        ("ui.chooser.select", #"{"session": "00000000000000000000000000000000", "device": "00000000000000000000000000000000", "remember": false}"#),
+    ])
+    func pageOriginatedUIRequestsAreRejected(type: String, json: String) async {
+        let body = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+        // A ui.* request carrying a page origin is a schema violation: nothing a page sends can become one.
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        #expect(await h.send(type, origin: originA, body).errorName == "DataError")
+        #expect(await h.ui(type, body.merging(["extra": 1]) { a, _ in a }).errorName == "DataError")
+    }
+
+    @Test func pageRequestsNeedTheirOrigin() async {
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        for type in ["serial.getPorts", "serial.requestPort"] {
+            let body: [String: Any] = type == "serial.getPorts" ? [:] : ["request": hexID("1"), "filters": [], "waitMs": 0]
+            #expect(await h.ui(type, body).errorName == "DataError")
+        }
+    }
+
+    @Test func noDeviceListWithoutAPendingRequest() async {
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        #expect(await h.ui("ui.chooser.open", ["origin": originA]).errorName == "NotFoundError")
+        let state = await h.ui("ui.state")
+        #expect(state.body?["pending"] as? [String] == [])
+        #expect(state.body?["grants"] as? [Any] != nil)
+        #expect(!String(describing: state.body ?? [:]).contains("/dev/"), "management state lists no devices")
+    }
+
+    @Test func chooserIsScopedToTheRequestingOriginAndItsFilters() async {
+        let cp2102 = usbDevice("/dev/cu.usbserial-1", registryID: 1)
+        let ftdi = usbDevice("/dev/cu.usbserial-2", registryID: 2, vendor: 0x0403, product: 0x6001)
+        let h = Harness(devices: [cp2102, ftdi])
+        async let pending = h.requestPort(origin: originB, filters: [["usbVendorId": 0x0403, "usbProductId": 0x6001]], waitMs: 300)
+        let chooser = try! #require(await h.openChooser(originB))
+        #expect(chooser.origin == originB)
+        #expect(chooser.devices.count == 1)
+        #expect(chooser.devices.first?["detail"]?.contains("0403:6001") == true)
+        #expect(chooser.devices.first?["device"]?.count == 32, "rows carry opaque ids, not paths or registry IDs")
+        // Another origin has no pending request, so no chooser and no device list.
+        #expect(await h.ui("ui.chooser.open", ["origin": originA]).errorName == "NotFoundError")
+        #expect((await h.ui("ui.state")).body?["pending"] as? [String] == [originB])
+        _ = await pending
+    }
+
+    @Test func selectionOutsideTheOfferedListIsRefused() async {
+        let cp2102 = usbDevice("/dev/cu.usbserial-1", registryID: 1)
+        let ftdi = usbDevice("/dev/cu.usbserial-2", registryID: 2, vendor: 0x0403, product: 0x6001)
+        let h = Harness(devices: [cp2102])
+        async let reply = h.requestPort(filters: [["usbVendorId": 0x10C4]], waitMs: 2000)
+        let chooser = try! #require(await h.openChooser())
+        // An id never offered, and a device plugged in after the list was shown, are both refused.
+        #expect(await h.select(chooser, hexID("9")).errorName == "NotFoundError")
+        h.devices.set([cp2102, ftdi])
+        #expect(chooser.devices.count == 1)
+        // The filtered-out device is never offered, even after a refresh.
+        let polled = await h.ui("ui.chooser.poll", ["session": chooser.session])
+        #expect((polled.body?["devices"] as? [[String: String]])?.count == 1)
+        // A device that was offered but has since been unplugged is refused too.
+        h.devices.set([ftdi])
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "NotFoundError")
+        #expect(h.grants.allGrants.isEmpty)
+        h.devices.set([cp2102])
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == nil, "the stable id selects once it is back")
+        #expect(granted(await reply) != nil)
+    }
+
+    @Test func sessionTokensAreNotTransferable() async {
+        let device = usbDevice("/dev/cu.x", registryID: 1)
+        let h = Harness(devices: [device])
+        async let a = h.requestPort(origin: originA, waitMs: 2000)
+        async let b = h.requestPort(origin: originB, waitMs: 2000)
+        let chooserA = try! #require(await h.openChooser(originA))
+        let chooserB = try! #require(await h.openChooser(originB))
+        // B's device id under A's session (and a made-up session) grants nothing.
+        #expect(await h.select(chooserA, chooserB.deviceIDs[0]).errorName == "NotFoundError")
+        let forged = OpenedChooser(session: hexID("7"), origin: originA, devices: chooserA.devices)
+        #expect(await h.select(forged, chooserA.deviceIDs[0]).errorName == "InvalidStateError")
+        #expect(h.grants.allGrants.isEmpty)
+        // Opening A again (a second popup) replaces its view: the first token stops working.
+        let reopened = try! #require(await h.openChooser(originA))
+        #expect(await h.select(chooserA, chooserA.deviceIDs[0]).errorName == "InvalidStateError")
+        #expect(await h.select(reopened, reopened.deviceIDs[0]).errorName == nil)
+        _ = await h.ui("ui.chooser.cancel", ["session": chooserB.session])
+        #expect(granted(await a) != nil)
+        #expect(await b.errorName == "NotFoundError")
+        #expect(h.grants.allGrants.map(\.origin) == [originA])
+    }
+
+    @Test func viewExpiresWithoutPollsButTheRequestStaysPending() async throws {
+        var limits = Harness.limits()
+        limits.chooserViewTTL = .milliseconds(150)
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)], limits: limits)
+        async let reply = h.requestPort(waitMs: 2000)
+        let chooser = try #require(await h.openChooser())
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == nil, "a poll keeps it alive")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == nil)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == "InvalidStateError")
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
+        #expect(h.grants.allGrants.isEmpty)
+        // The page is still waiting; clicking the toolbar button again opens a fresh view.
+        let again = try #require(await h.openChooser())
+        #expect(await h.select(again, again.deviceIDs[0]).errorName == nil)
+        #expect(granted(await reply) != nil)
+    }
+
+    @Test func inputGuardIsEnforcedNatively() async throws {
+        var limits = Harness.limits()
+        limits.chooserInputGuard = .milliseconds(200)
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)], limits: limits)
+        async let reply = h.requestPort(waitMs: 2000)
+        let chooser = try #require(await h.openChooser())
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(await h.select(chooser, chooser.deviceIDs[0], remember: true).errorName == nil)
+        #expect(granted(await reply) != nil)
+        #expect(h.grants.allGrants.first?.lifetime == .persistent)
+    }
+
+    @Test func cancelIsIdempotentAndEndsTheRequest() async {
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        async let reply = h.requestPort(waitMs: 2000)
+        let chooser = await h.openChooser()!
+        #expect(await h.ui("ui.chooser.cancel", ["session": chooser.session]).errorName == nil)
+        #expect(await h.ui("ui.chooser.cancel", ["session": chooser.session]).errorName == nil)
+        #expect(await reply.errorName == "NotFoundError")
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
+    }
+}
+
 @Suite struct NoCrossOriginLeakage {
     @Test func grantsAndHandlesAreScopedToTheirOrigin() async {
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
         guard let portA = granted(await h.requestPort(origin: originA)) else {
             Issue.record("no grant")
             return
@@ -202,7 +346,7 @@ private func peer(_ path: String) async throws -> SerialPort {
     @Test func liveConnectionIsInvisibleToOtherOrigins() async throws {
         guard PTYPair.isAvailable else { return }
         let pty = try PTYPair()
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice(pty.first, registryID: 1)])
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
         let port = try #require(granted(await h.requestPort()))
         #expect(await h.open(port).errorName == nil)
         #expect(await h.read(origin: originB).errorName == "InvalidStateError")
@@ -221,10 +365,11 @@ private func peer(_ path: String) async throws -> SerialPort {
         guard PTYPair.isAvailable else { return }
         let pty = try PTYPair()
         let origin = path == "exception" ? "http://ha.lan:8123" : originA
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice(pty.first, registryID: 1)])
-        if path == "exception" { try h.grants.addInsecureException(origin) }
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
+        if path == "exception" { #expect(await h.ui("ui.exception.add", ["origin": origin]).errorName == nil) }
         let port = try #require(granted(await h.requestPort(origin: origin)))
         #expect(await h.open(port, origin: origin).errorName == nil)
+        #expect(((await h.ui("ui.state")).body?["grants"] as? [[String: Any]])?.first?["inUse"] as? Bool == true)
         let far = try await peer(pty.second)
         defer { Task { await far.close() } }
         try await far.write(Data("hi".utf8))
@@ -234,9 +379,9 @@ private func peer(_ path: String) async throws -> SerialPort {
         try await Task.sleep(for: .milliseconds(100))
         let started = ContinuousClock.now
         switch path {
-        case "revoke": try await h.service.revoke(PortID(raw: port))
+        case "revoke": #expect(await h.ui("ui.revoke", ["port": port]).errorName == nil)
         case "forget": #expect(await h.send("port.forget", origin: origin, ["port": port]).errorName == nil)
-        case "exception": try await h.service.removeInsecureException(origin)
+        case "exception": #expect(await h.ui("ui.exception.remove", ["origin": origin]).errorName == nil)
         case "session": await h.service.endSession()
         default: try h.grants.revoke(PortID(raw: port)) // no reconcile: the next request must notice by itself
         }
@@ -268,61 +413,69 @@ private func peer(_ path: String) async throws -> SerialPort {
 
     @Test func persistentGrantsSurviveSessionEnd() async {
         let device = usbDevice("/dev/cu.x", registryID: 1)
-        let h = Harness(chooser: { ScriptedChooser.picking($0, lifetime: .persistent) }, devices: [device])
+        let h = Harness(user: .picks(.persistent), devices: [device])
         let port = granted(await h.requestPort())
         await h.service.endSession()
         #expect(await h.ports().first?["port"] as? String == port)
+        let listed = (await h.ui("ui.state")).body?["grants"] as? [[String: Any]]
+        #expect(listed?.first?["remembered"] as? Bool == true)
+        #expect(listed?.first?["usbVendorId"] as? Int == 0x10C4)
     }
 }
 
 @Suite struct InsecureOrigins {
     @Test func needExplicitException() async throws {
         let insecure = "http://homeassistant.local:8123"
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
         for type in ["serial.getPorts", "echo"] {
             let body: [String: Any] = type == "echo" ? ["data": ""] : [:]
             #expect(await h.send(type, origin: insecure, body).errorName == "SecurityError")
         }
         #expect(await h.requestPort(origin: insecure).errorName == "SecurityError")
-        try h.grants.addInsecureException(insecure)
+        #expect(await h.ui("ui.exception.add", ["origin": insecure]).errorName == nil)
         #expect(granted(await h.requestPort(origin: insecure)) != nil)
         // Only that exact origin: another port or host on the LAN stays blocked.
         #expect(await h.send("serial.getPorts", origin: "http://homeassistant.local:8124", [:]).errorName == "SecurityError")
         let config = await h.send("config", origin: nil, [:])
         #expect(config.body?["insecureOrigins"] as? [String] == [insecure])
+        #expect((await h.ui("ui.state")).body?["insecureOrigins"] as? [String] == [insecure])
     }
 
-    @Test func exceptionsOnlyForPlainHTTP() {
+    @Test func removingAnExceptionClosesItsPendingChooser() async {
+        let insecure = "http://ha.lan"
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        _ = await h.ui("ui.exception.add", ["origin": insecure])
+        async let reply = h.requestPort(origin: insecure, waitMs: 2000)
+        let chooser = try! #require(await h.openChooser(insecure))
+        _ = await h.ui("ui.exception.remove", ["origin": insecure])
+        #expect(await reply.errorName == "SecurityError")
+        #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
+    }
+
+    @Test func exceptionsOnlyForPlainHTTP() async {
+        let h = Harness()
+        for bad in ["https://a.example", "http://localhost:8080", "http://127.0.0.1", "ftp://x", "http://a.example/path", "nonsense"] {
+            #expect(await h.ui("ui.exception.add", ["origin": bad]).errorName == "DataError", "\(bad)")
+        }
+        #expect(h.grants.insecureExceptions.isEmpty)
         let store = GrantStore(file: nil)
         for bad in ["https://a.example", "http://localhost:8080", "http://127.0.0.1", "ftp://x", "http://a.example/path", "nonsense"] {
             #expect(throws: GrantStoreError.self, "\(bad)") { try store.addInsecureException(bad) }
         }
-        #expect(Origin.insecureOrigin(fromUserInput: " HomeAssistant.local:8123/lovelace ") == "http://homeassistant.local:8123")
-        #expect(Origin.insecureOrigin(fromUserInput: "http://ha.lan:80") == "http://ha.lan")
-        #expect(Origin.insecureOrigin(fromUserInput: "https://ha.lan") == nil)
-        #expect(Origin.insecureOrigin(fromUserInput: "localhost:8000") == nil)
-        #expect(Origin.insecureOrigin(fromUserInput: "http://user:pw@ha.lan") == nil)
     }
 }
 
 @Suite struct RequestPortFlow {
     @Test func pendingRequestIsResendSafeAndOnePerOrigin() async {
-        let gate = AsyncStream<Void>.makeStream()
-        let device = usbDevice("/dev/cu.x", registryID: 1)
-        let h = Harness(chooser: { _ in
-            ScriptedChooser { _ in
-                for await _ in gate.stream { break }
-                return .selected(device, .session)
-            }
-        }, devices: [device])
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)])
         #expect(await h.requestPort(waitMs: 50).body?["status"] as? String == "pending")
         #expect(await h.requestPort(request: hexID("2"), waitMs: 0).errorName == "InvalidStateError")
         #expect(await h.requestPort(filters: [["usbVendorId": 1]], waitMs: 0).errorName == "InvalidStateError")
-        // Another origin is not blocked by A's pending chooser (it queues natively).
+        // Another origin is not blocked by A's pending chooser.
         #expect(await h.requestPort(origin: originB, waitMs: 0).body?["status"] as? String == "pending")
         async let resent = h.requestPort(waitMs: 2000)
-        try? await Task.sleep(for: .milliseconds(50))
-        gate.continuation.yield()
+        let chooser = await h.openChooser()!
+        _ = await h.select(chooser, chooser.deviceIDs[0])
         let first = granted(await resent)
         #expect(first != nil)
         // A late resend of the same request gets the same answer, not a second chooser.
@@ -330,14 +483,15 @@ private func peer(_ path: String) async throws -> SerialPort {
     }
 
     @Test func abandonedChooserIsClosed() async {
-        let chooser = ScriptedChooser.waitingForever()
         var limits = Harness.limits()
         limits.chooserAbandonAfter = .milliseconds(150)
-        let h = Harness(chooser: { _ in chooser }, limits: limits)
+        let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)], limits: limits)
         #expect(await h.requestPort(waitMs: 0).body?["status"] as? String == "pending")
+        let chooser = await h.openChooser()!
         try? await Task.sleep(for: .milliseconds(600))
-        #expect(chooser.cancellations == 1)
         #expect(await h.requestPort(waitMs: 0).errorName == "NotFoundError")
+        #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == "InvalidStateError")
+        #expect((await h.ui("ui.state")).body?["pending"] as? [String] == [])
     }
 }
 
@@ -345,7 +499,7 @@ private func peer(_ path: String) async throws -> SerialPort {
     @Test func dataSignalsAndClose() async throws {
         guard PTYPair.isAvailable else { return }
         let pty = try PTYPair()
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice(pty.first, registryID: 1)])
+        let h = Harness(user: .picks(.session), devices: [usbDevice(pty.first, registryID: 1)])
         let port = try #require(granted(await h.requestPort()))
         let opened = await h.open(port)
         #expect(opened.body?["credit"] as? Int == BridgeService.Limits().serialWriteWindow)
@@ -378,7 +532,7 @@ private func peer(_ path: String) async throws -> SerialPort {
     }
 
     @Test func unpluggedGrantedDeviceFailsToOpen() async {
-        let h = Harness(chooser: { ScriptedChooser.picking($0) }, devices: [usbDevice("/dev/cu.x", registryID: 1)])
+        let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
         let port = granted(await h.requestPort())!
         h.devices.set([])
         #expect(await h.open(port).errorName == "NetworkError")
@@ -485,93 +639,3 @@ extension SerialPort {
     }
 }
 
-// MARK: Chooser core
-
-@MainActor
-private final class RecordingPresenter: ChooserPresenter {
-    var presented: [ChooserSession] = []
-    var dismissed: [UUID] = []
-    func present(_ session: ChooserSession) { presented.append(session) }
-    func dismiss(_ session: ChooserSession) { dismissed.append(session.id) }
-}
-
-@MainActor @Suite struct ChooserCore {
-    let cp2102 = usbDevice("/dev/cu.usbserial-1", registryID: 1)
-    let ftdi = usbDevice("/dev/cu.usbserial-2", registryID: 2, vendor: 0x0403, product: 0x6001)
-    let bluetooth = SerialDevice(path: "/dev/cu.Bluetooth-Incoming-Port", registryID: 3, usb: nil)
-
-    private func waitFor(_ condition: () -> Bool) async {
-        for _ in 0..<200 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
-    }
-
-    @Test func showsAndAcceptsOnlyFilteredDevices() async {
-        let devices = StaticDevices([cp2102, ftdi, bluetooth])
-        let presenter = RecordingPresenter()
-        let coordinator = ChooserCoordinator(devices: devices, presenter: presenter, inputGuard: .zero)
-        async let outcome = coordinator.choose(ChooserRequest(origin: originA, filters: [PortFilter(vendorID: 0x10C4)]))
-        await waitFor { !presenter.presented.isEmpty }
-        let session = try! #require(presenter.presented.first)
-        #expect(session.devices == [cp2102])
-        #expect(session.selection == nil, "nothing is preselected")
-        session.selection = ftdi.registryID
-        #expect(!session.connect(), "a device outside the filters cannot be chosen")
-        session.selection = cp2102.registryID
-        session.remember = true
-        #expect(session.connect())
-        #expect(await outcome == .selected(cp2102, .persistent))
-        #expect(presenter.dismissed == [session.id])
-    }
-
-    @Test func noFiltersShowEverythingIncludingNonUSB() async {
-        let session = ChooserSession(request: ChooserRequest(origin: originA, filters: []))
-        session.update([ftdi, bluetooth, cp2102])
-        #expect(Set(session.devices.map(\.registryID)) == [1, 2, 3])
-    }
-
-    @Test func inputGuardBlocksImmediateConnect() async throws {
-        let devices = StaticDevices([cp2102])
-        let presenter = RecordingPresenter()
-        let coordinator = ChooserCoordinator(devices: devices, presenter: presenter, inputGuard: .milliseconds(200))
-        async let outcome = coordinator.choose(ChooserRequest(origin: originA, filters: []))
-        await waitFor { !presenter.presented.isEmpty }
-        let session = try #require(presenter.presented.first)
-        session.selection = cp2102.registryID
-        #expect(!session.connect())
-        try await Task.sleep(for: .milliseconds(250))
-        #expect(session.connect())
-        #expect(await outcome == .selected(cp2102, .session))
-    }
-
-    @Test func hotplugUpdatesListAndDropsVanishedSelection() async {
-        let devices = StaticDevices([cp2102])
-        let presenter = RecordingPresenter()
-        let coordinator = ChooserCoordinator(devices: devices, presenter: presenter, inputGuard: .zero)
-        async let outcome = coordinator.choose(ChooserRequest(origin: originA, filters: []))
-        await waitFor { !presenter.presented.isEmpty }
-        let session = presenter.presented[0]
-        session.selection = cp2102.registryID
-        devices.set([ftdi])
-        await waitFor { session.devices == [ftdi] }
-        #expect(session.selection == nil)
-        #expect(!session.connect())
-        session.cancel()
-        #expect(await outcome == .cancelled)
-    }
-
-    @Test func requestsQueueAndCancellationDismisses() async {
-        let presenter = RecordingPresenter()
-        let coordinator = ChooserCoordinator(devices: StaticDevices([cp2102]), presenter: presenter, inputGuard: .zero)
-        let first = Task { await coordinator.choose(ChooserRequest(origin: originA, filters: [])) }
-        await waitFor { presenter.presented.count == 1 }
-        let second = Task { await coordinator.choose(ChooserRequest(origin: originB, filters: [])) }
-        try? await Task.sleep(for: .milliseconds(20))
-        #expect(presenter.presented.count == 1, "one chooser at a time")
-        first.cancel()
-        #expect(await first.value == .cancelled)
-        await waitFor { presenter.presented.count == 2 }
-        #expect(presenter.presented.last?.request.origin == originB)
-        coordinator.cancelAll(origin: originB)
-        #expect(await second.value == .cancelled)
-        #expect(presenter.dismissed.count == 2)
-    }
-}

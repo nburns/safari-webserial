@@ -26,25 +26,37 @@ public actor BridgeService {
         public var chooserAbandonAfter: Duration = .seconds(45)
         /// How long a finished requestPort keeps its answer for resends of the same request.
         public var chooserResultRetention: Duration = .seconds(60)
+        /// A selection sooner than this after the popup opened a chooser is refused (ADR 0009, 0011).
+        public var chooserInputGuard: Duration = .milliseconds(500)
+        /// A chooser view the popup has not polled for this long ends: its token stops working and the device
+        /// list is no longer served. The request itself stays pending (ADR 0011).
+        public var chooserViewTTL: Duration = .seconds(10)
 
         public init() {}
     }
 
-    /// Where grants, devices and the chooser come from. The app passes the real ones.
+    /// Where grants and devices come from. The app passes the real ones.
     public struct Environment: Sendable {
         public var grants: GrantStore
         public var devices: any DeviceSource
-        public var chooser: any PortChooser
+        /// Problems found at startup, reported to the popup with `ui.state`.
+        public var problems: [String]
+        /// Called with the origin whenever a new requestPort starts waiting for the popup (dev hook only).
+        public var chooserRequested: (@Sendable (String) -> Void)?
 
-        public init(grants: GrantStore, devices: any DeviceSource, chooser: any PortChooser) {
+        public init(
+            grants: GrantStore, devices: any DeviceSource, problems: [String] = [],
+            chooserRequested: (@Sendable (String) -> Void)? = nil
+        ) {
             self.grants = grants
             self.devices = devices
-            self.chooser = chooser
+            self.problems = problems
+            self.chooserRequested = chooserRequested
         }
 
-        /// No devices, nothing persisted, every chooser cancelled.
+        /// No devices, nothing persisted.
         public static func inert() -> Environment {
-            Environment(grants: GrantStore(file: nil), devices: StaticDevices(), chooser: CancellingChooser())
+            Environment(grants: GrantStore(file: nil), devices: StaticDevices())
         }
     }
 
@@ -106,14 +118,15 @@ public actor BridgeService {
 
     private final class PendingChoice {
         let filters: [PortFilter]
-        var task: Task<Void, Never>?
+        let session: ChooserSession
         var result: Result<[String: any Sendable], BridgeError>?
         var lastPolled: ContinuousClock.Instant
         var finishedAt: ContinuousClock.Instant?
         let waiters = Slot()
 
-        init(filters: [PortFilter], now: ContinuousClock.Instant) {
-            self.filters = filters
+        init(session: ChooserSession, now: ContinuousClock.Instant) {
+            filters = session.request.filters
+            self.session = session
             lastPolled = now
         }
     }
@@ -139,7 +152,6 @@ public actor BridgeService {
     /// The device the user picked for a grant, by registry ID: tells apart devices that share an identity
     /// (a vendor serial number reused on every unit). Not persisted.
     private var chosenDevice: [PortID: UInt64] = [:]
-    private var connectionsObserver: (@Sendable (Set<PortID>) -> Void)?
 
     public init(limits: Limits = Limits(), environment: Environment = .inert()) {
         self.limits = limits
@@ -160,13 +172,7 @@ public actor BridgeService {
         }
     }
 
-    // MARK: Management (app UI)
-
-    /// Called with the set of grants that have an open port whenever it changes.
-    public func setConnectionsObserver(_ observer: (@Sendable (Set<PortID>) -> Void)?) {
-        connectionsObserver = observer
-        observer?(Set(connections.keys))
-    }
+    // MARK: Management
 
     public var connectedPorts: Set<PortID> { Set(connections.keys) }
 
@@ -176,12 +182,6 @@ public actor BridgeService {
         let outcome = Result { try env.grants.revoke(id) }
         await reconcile()
         _ = try outcome.get()
-    }
-
-    public func revokeAll(origin: String) async throws {
-        let outcome = Result { try env.grants.revokeAll(origin: origin) }
-        await reconcile()
-        try outcome.get()
     }
 
     public func removeInsecureException(_ origin: String) async throws {
@@ -204,7 +204,7 @@ public actor BridgeService {
             closing += teardown(key, reason: Self.revoked)
         }
         for (key, choice) in choices where choice.result == nil && !env.grants.isAllowed(origin: key.origin) {
-            choice.task?.cancel()
+            finishChoice(key, .cancelled)
         }
         for port in closing { await port.close() }
     }
@@ -213,10 +213,14 @@ public actor BridgeService {
 
     private func perform(_ request: Request) async throws(BridgeError) -> [String: any Sendable] {
         sweep()
+        if let reply = try await performUI(request) { return reply }
         if let origin = request.origin, !env.grants.isAllowed(origin: origin) {
             throw BridgeError(.securityError, "Web Serial requires a secure context")
         }
         switch request {
+        case .uiState, .uiRevoke, .uiAddException, .uiRemoveException, .chooserOpen, .chooserPoll, .chooserSelect,
+             .chooserCancel:
+            preconditionFailure("handled by performUI")
         case let .hello(maxChunkBytes):
             return ["maxChunkBytes": min(maxChunkBytes, limits.maxChunkBytes), "maxWaitMs": limits.maxWaitMs]
         case .config:
@@ -278,6 +282,102 @@ public actor BridgeService {
         }
     }
 
+    // MARK: Extension UI (ADR 0011)
+
+    /// Requests from the toolbar popup. The background relays them only from the popup's own page; none of them
+    /// carries a page origin. Returns nil for every other request.
+    private func performUI(_ request: Request) async throws(BridgeError) -> [String: any Sendable]? {
+        switch request {
+        case .uiState:
+            return uiState()
+        case let .uiRevoke(id):
+            do {
+                try await revoke(id)
+            } catch {
+                // Revoked in memory already; the popup shows the save problem from ui.state.
+                log.error("revocation could not be saved: \(String(describing: error), privacy: .public)")
+            }
+            return [:]
+        case let .uiAddException(origin):
+            guard origin.hasPrefix("http://"), !Origin.isPotentiallyTrustworthy(origin) else {
+                throw BridgeError(.dataError, "only plain-HTTP origins need an exception")
+            }
+            do {
+                try env.grants.addInsecureException(origin)
+            } catch {
+                throw BridgeError(.unknownError, "could not save the exception")
+            }
+            return [:]
+        case let .uiRemoveException(origin):
+            do {
+                try await removeInsecureException(origin)
+            } catch {
+                log.error("exception removal could not be saved: \(String(describing: error), privacy: .public)")
+            }
+            return [:]
+        case let .chooserOpen(origin):
+            guard let choice = choices.first(where: { $0.key.origin == origin && $0.value.result == nil })?.value else {
+                throw BridgeError(.notFoundError, "no port request is waiting for this site")
+            }
+            let view = choice.session.open(devices: env.devices.devices, now: clock.now)
+            return [
+                "session": view.token.raw, "origin": origin, "devices": Self.entries(view.entries),
+                "guardMs": Self.milliseconds(limits.chooserInputGuard), "ttlMs": Self.milliseconds(limits.chooserViewTTL),
+            ]
+        case let .chooserPoll(token):
+            let choice = try pendingChoice(token).choice
+            return ["devices": Self.entries(try choice.session.refresh(token, devices: env.devices.devices, now: clock.now))]
+        case let .chooserSelect(token, device, remember):
+            let (key, choice) = try pendingChoice(token)
+            let outcome = try choice.session.select(
+                token, entry: device, remember: remember, devices: env.devices.devices, now: clock.now)
+            finishChoice(key, outcome)
+            _ = try choice.result?.get()
+            return [:]
+        case let .chooserCancel(token):
+            // Idempotent: the popup also cancels on close, after a choice may already have finished it.
+            if let pending = try? pendingChoice(token) { finishChoice(pending.key, .cancelled) }
+            return [:]
+        default:
+            return nil
+        }
+    }
+
+    private func pendingChoice(_ token: ChooserToken) throws(BridgeError) -> (key: ChoiceKey, choice: PendingChoice) {
+        guard let entry = choices.first(where: { $0.value.result == nil && $0.value.session.owns(token) }) else {
+            throw BridgeError(.invalidStateError, "the chooser session has ended")
+        }
+        return (key: entry.key, choice: entry.value)
+    }
+
+    private func uiState() -> [String: any Sendable] {
+        let grants: [[String: any Sendable]] = env.grants.allGrants.map { grant in
+            var entry: [String: any Sendable] = [
+                "port": grant.id.raw, "origin": grant.origin, "name": String(grant.deviceName.prefix(200)),
+                "remembered": grant.lifetime == .persistent, "inUse": connections[grant.id] != nil,
+            ]
+            if let ids = grant.usbIDs {
+                entry["usbVendorId"] = Int(ids.vendorID)
+                entry["usbProductId"] = Int(ids.productID)
+            }
+            return entry
+        }
+        let pending = Set(choices.filter { $0.value.result == nil }.map(\.key.origin)).sorted()
+        return [
+            "grants": grants, "insecureOrigins": env.grants.insecureExceptions.map(\.origin), "pending": pending,
+            // The extension caps strings it accepts; problem texts quote OS errors of unbounded length.
+            "problems": (env.problems + [env.grants.loadProblem, env.grants.saveProblem].compactMap { $0 }).map { String($0.prefix(500)) },
+        ]
+    }
+
+    private static func entries(_ entries: [ChooserEntry]) -> [[String: any Sendable]] {
+        entries.map { ["device": $0.id, "name": String($0.name.prefix(200)), "detail": String($0.detail.prefix(200))] }
+    }
+
+    private static func milliseconds(_ d: Duration) -> Int {
+        Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000)
+    }
+
     // MARK: Ports and grants
 
     /// Ports `origin` was granted whose device is plugged in (spec getPorts()). Never lists anything else.
@@ -301,13 +401,11 @@ public actor BridgeService {
             if choices.contains(where: { $0.key.origin == key.origin && $0.value.result == nil }) {
                 throw BridgeError(.invalidStateError, "another port request from this origin is pending")
             }
-            let choice = PendingChoice(filters: filters, now: clock.now)
-            choices[key] = choice
-            let chooser = env.chooser
-            choice.task = Task { [weak self] in
-                let outcome = await chooser.choose(ChooserRequest(origin: key.origin, filters: filters))
-                await self?.finishChoice(key, outcome)
-            }
+            let session = ChooserSession(
+                request: ChooserRequest(origin: key.origin, filters: filters), inputGuard: limits.chooserInputGuard,
+                ttl: limits.chooserViewTTL)
+            choices[key] = PendingChoice(session: session, now: clock.now)
+            env.chooserRequested?(key.origin)
             Task { [weak self, abandon = limits.chooserAbandonAfter] in
                 while let self, await self.watchChoice(key) {
                     try? await Task.sleep(for: abandon / 3)
@@ -330,14 +428,16 @@ public actor BridgeService {
         guard let choice = choices[key], choice.result == nil else { return false }
         if clock.now - choice.lastPolled > limits.chooserAbandonAfter {
             log.notice("closing abandoned chooser")
-            choice.task?.cancel()
+            finishChoice(key, .cancelled)
         }
         return true
     }
 
     private func finishChoice(_ key: ChoiceKey, _ outcome: ChooserOutcome) {
-        guard let choice = choices[key] else { return }
+        guard let choice = choices[key], choice.result == nil else { return }
         switch outcome {
+        case .cancelled where !env.grants.isAllowed(origin: key.origin):
+            choice.result = .failure(BridgeError(.securityError, "Web Serial requires a secure context"))
         case .cancelled:
             // Spec wording (and Chrome's) for a dismissed chooser.
             choice.result = .failure(BridgeError(.notFoundError, "No port selected by the user."))
@@ -422,7 +522,6 @@ public actor BridgeService {
         nextToken += 1
         streams[key] = Stream(capacity: limits.maxChunkBytes, now: clock.now, serial: link)
         connections[id] = key
-        connectionsObserver?(Set(connections.keys))
         return ["credit": limits.serialWriteWindow]
     }
 
@@ -482,7 +581,6 @@ public actor BridgeService {
         stream.writers.wake()
         guard let link = stream.serial else { return [] }
         connections[link.grant] = nil
-        connectionsObserver?(Set(connections.keys))
         return [link.port]
     }
 
@@ -629,8 +727,3 @@ public actor BridgeService {
     }
 }
 
-/// Dismisses every request: for services with no UI (tests, loopback-only use).
-public struct CancellingChooser: PortChooser {
-    public init() {}
-    public func choose(_ request: ChooserRequest) async -> ChooserOutcome { .cancelled }
-}

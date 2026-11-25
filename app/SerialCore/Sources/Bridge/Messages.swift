@@ -3,7 +3,7 @@ import SerialCore
 
 /// Bridge protocol (docs/protocol.md). Mirrors extension/src/protocol; keep the two in lockstep.
 public enum BridgeProtocol {
-    public static let version = 2
+    public static let version = 3
     /// Most filters one requestPort may carry; far more than any real page needs.
     public static let maxFilters = 64
     /// Hard cap on any `data` field, matching MAX_DATA_BYTES in the extension (ADR 0007).
@@ -63,10 +63,7 @@ public struct PortID: Hashable, Sendable, Codable, CustomStringConvertible {
         self.raw = raw
     }
 
-    static func random() -> PortID {
-        var g = SystemRandomNumberGenerator()
-        return PortID(raw: (0..<4).map { _ in String(format: "%08x", g.next() as UInt32) }.joined())
-    }
+    static func random() -> PortID { PortID(raw: randomHexID()) }
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -94,10 +91,13 @@ public struct PortFilter: Hashable, Sendable {
 }
 
 public enum Request: Equatable, Sendable {
-    /// The page origin behind the request; nil for the background's own requests (hello, config).
+    /// The page origin behind the request; nil for the extension's own requests (hello, config, and the
+    /// popup's `ui.*`, which never act for a page).
     public var origin: String? {
         switch self {
-        case .hello, .config: nil
+        case .hello, .config, .uiState, .uiRevoke, .uiAddException, .uiRemoveException, .chooserOpen, .chooserPoll,
+             .chooserSelect, .chooserCancel:
+            nil
         case let .echo(origin, _), let .loopbackOpen(origin, _), let .streamClose(origin, _): origin
         case let .streamWrite(origin, _, _, _, _), let .streamRead(origin, _, _, _, _): origin
         case let .requestPort(origin, _, _, _), let .getPorts(origin), let .forget(origin, _): origin
@@ -120,6 +120,17 @@ public enum Request: Equatable, Sendable {
     case portClose(origin: String, port: PortID)
     case portSetSignals(origin: String, port: PortID, signals: OutputSignals)
     case portGetSignals(origin: String, port: PortID)
+
+    // Extension UI (the toolbar popup; ADR 0011). The background accepts these only from the popup.
+    case uiState
+    case uiRevoke(port: PortID)
+    case uiAddException(origin: String)
+    case uiRemoveException(origin: String)
+    /// `origin` names the pending requestPort to show; it is not the requester of this message.
+    case chooserOpen(origin: String)
+    case chooserPoll(session: ChooserToken)
+    case chooserSelect(session: ChooserToken, device: String, remember: Bool)
+    case chooserCancel(session: ChooserToken)
 }
 
 public struct Envelope: Equatable, Sendable {
@@ -165,15 +176,8 @@ extension Envelope {
     }
 
     private static func parseBody(type: String, fields f: inout Fields) throws(ProtocolViolation) -> Request {
+        if let request = try parseOwnBody(type: type, fields: &f) { return request }
         switch type {
-        case "hello", "config":
-            if f.has("origin") { throw ProtocolViolation(path: "request.origin", detail: "unknown field") }
-            var b = try f.object("body")
-            let request: Request = type == "hello"
-                ? .hello(maxChunkBytes: try b.integer("maxChunkBytes", min: 1, max: BridgeProtocol.maxDataBytes))
-                : .config
-            try b.finish()
-            return request
         case "echo", "loopback.open", "stream.write", "stream.read", "stream.close", "serial.requestPort",
              "serial.getPorts", "port.forget", "port.open", "port.close", "port.setSignals", "port.getSignals":
             break
@@ -227,6 +231,37 @@ extension Envelope {
         }
         try b.finish()
         return request
+    }
+
+    /// The extension's own requests: no envelope origin, since no page is behind them.
+    private static func parseOwnBody(type: String, fields f: inout Fields) throws(ProtocolViolation) -> Request? {
+        let own = ["hello", "config", "ui.state", "ui.revoke", "ui.exception.add", "ui.exception.remove",
+                   "ui.chooser.open", "ui.chooser.poll", "ui.chooser.select", "ui.chooser.cancel"]
+        guard own.contains(type) else { return nil }
+        if f.has("origin") { throw ProtocolViolation(path: "request.origin", detail: "unknown field") }
+        var b = try f.object("body")
+        let request: Request
+        switch type {
+        case "hello": request = .hello(maxChunkBytes: try b.integer("maxChunkBytes", min: 1, max: BridgeProtocol.maxDataBytes))
+        case "config": request = .config
+        case "ui.state": request = .uiState
+        case "ui.revoke": request = .uiRevoke(port: try port(&b))
+        case "ui.exception.add": request = .uiAddException(origin: try b.string("origin", maxLength: 300, matching: originPattern))
+        case "ui.exception.remove": request = .uiRemoveException(origin: try b.string("origin", maxLength: 300, matching: originPattern))
+        case "ui.chooser.open": request = .chooserOpen(origin: try b.string("origin", maxLength: 300, matching: originPattern))
+        case "ui.chooser.poll": request = .chooserPoll(session: try session(&b))
+        case "ui.chooser.select":
+            request = .chooserSelect(
+                session: try session(&b), device: try b.string("device", maxLength: 32, matching: hexIDPattern),
+                remember: try b.boolean("remember"))
+        default: request = .chooserCancel(session: try session(&b))
+        }
+        try b.finish()
+        return request
+    }
+
+    private static func session(_ b: inout Fields) throws(ProtocolViolation) -> ChooserToken {
+        ChooserToken(raw: try b.string("session", maxLength: 32, matching: hexIDPattern))
     }
 
     private static func stream(_ b: inout Fields) throws(ProtocolViolation) -> StreamID {

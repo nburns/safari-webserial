@@ -1,5 +1,4 @@
 import Foundation
-import Observation
 import SerialCore
 
 /// What the user decided in the chooser.
@@ -19,158 +18,126 @@ public struct ChooserRequest: Sendable, Equatable {
     }
 }
 
-/// Asks the user to pick a port. Cancelling the calling task dismisses the chooser with `.cancelled`.
-public protocol PortChooser: Sendable {
-    func choose(_ request: ChooserRequest) async -> ChooserOutcome
+/// The capability the popup holds while it shows a chooser: 128 random bits, minted by `ui.chooser.open`.
+public struct ChooserToken: Hashable, Sendable, CustomStringConvertible {
+    public let raw: String
+    public var description: String { raw }
+
+    static func random() -> ChooserToken { ChooserToken(raw: randomHexID()) }
 }
 
-/// One chooser, as the window shows it. UI-free: the window binds to it and calls `connect`/`cancel`;
-/// filtering and the rules for what may be selected live here so they are testable (ADR 0009).
-@MainActor @Observable
-public final class ChooserSession: Identifiable {
-    public let id = UUID()
-    public let request: ChooserRequest
-    /// Devices matching the request's filters. Devices that do not match are never shown or selectable.
-    public private(set) var devices: [SerialDevice] = []
-    /// Registry ID of the selected device. Nothing is preselected: the user must pick a row.
-    public var selection: UInt64?
-    /// "Remember this device": persistent grant instead of one for this session.
-    public var remember = false
-    public private(set) var outcome: ChooserOutcome?
-    /// Connect is ignored until this long after the chooser appeared, so a keystroke or click aimed at the
-    /// page when the chooser pops up cannot grant access.
-    public let inputGuard: Duration
-    public private(set) var shownAt: ContinuousClock.Instant?
+/// One row the chooser offers. `id` is opaque and scoped to its session; paths and registry IDs stay native.
+public struct ChooserEntry: Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let detail: String
+}
 
-    @ObservationIgnored var onResolve: ((ChooserOutcome) -> Void)?
+/// One pending `requestPort`, as the extension's popup chooser sees it (ADR 0011). UI-free and confined to its
+/// owner (the BridgeService actor). It decides what may be shown and selected:
+///
+/// - Only devices matching the request's filters are offered, under per-session opaque ids.
+/// - The device list is revealed only through a view: opened by the popup for this origin, addressed by a
+///   random token, kept alive by polls, expiring after `ttl` without one. Opening again replaces the view.
+/// - A selection must name a device from the list last offered to that view, still present and matching the
+///   filters, and arrive after `inputGuard` since the view opened, so input aimed at the page cannot grant.
+final class ChooserSession {
+    struct View {
+        let token: ChooserToken
+        let openedAt: ContinuousClock.Instant
+        var lastSeen: ContinuousClock.Instant
+        /// What this view was last shown, by entry id.
+        var offered: [String: SerialDevice]
+    }
 
-    public init(request: ChooserRequest, inputGuard: Duration = .milliseconds(500)) {
+    let request: ChooserRequest
+    let inputGuard: Duration
+    let ttl: Duration
+    private(set) var view: View?
+    /// Stable entry ids for the life of the session, so hotplug refreshes keep the popup's selection.
+    private var entryIDs: [UInt64: String] = [:]
+
+    init(request: ChooserRequest, inputGuard: Duration, ttl: Duration) {
         self.request = request
         self.inputGuard = inputGuard
+        self.ttl = ttl
     }
 
-    /// Host of the requesting origin, for the headline ("example.com wants to connect…").
-    public var host: String { URL(string: request.origin)?.host() ?? request.origin }
-
-    public var isGuarding: Bool {
-        guard let shownAt else { return true }
-        return ContinuousClock.now - shownAt < inputGuard
+    /// Opens (or replaces) the view and returns its token and the devices it may show.
+    func open(devices: [SerialDevice], now: ContinuousClock.Instant) -> (token: ChooserToken, entries: [ChooserEntry]) {
+        var view = View(token: .random(), openedAt: now, lastSeen: now, offered: [:])
+        let entries = offer(devices, to: &view)
+        self.view = view
+        return (view.token, entries)
     }
 
-    public var selectedDevice: SerialDevice? {
-        devices.first { $0.registryID == selection }
+    /// The current device list for a live view; extends its TTL.
+    func refresh(_ token: ChooserToken, devices: [SerialDevice], now: ContinuousClock.Instant) throws(BridgeError) -> [ChooserEntry] {
+        var view = try liveView(token, now: now)
+        view.lastSeen = now
+        let entries = offer(devices, to: &view)
+        self.view = view
+        return entries
     }
 
-    public var canConnect: Bool { outcome == nil && selectedDevice != nil && !isGuarding }
-
-    /// Grants the selected device. Returns false (and does nothing) if nothing valid is selected yet or the
-    /// input guard is still running.
-    @discardableResult
-    public func connect() -> Bool {
-        guard canConnect, let device = selectedDevice else { return false }
-        resolve(.selected(device, remember ? .persistent : .session))
-        return true
+    /// The user's pick, validated against everything the view was offered.
+    func select(
+        _ token: ChooserToken, entry: String, remember: Bool, devices: [SerialDevice], now: ContinuousClock.Instant
+    ) throws(BridgeError) -> ChooserOutcome {
+        let view = try liveView(token, now: now)
+        guard now - view.openedAt >= inputGuard else {
+            throw BridgeError(.invalidStateError, "the chooser was opened too recently")
+        }
+        guard let device = view.offered[entry] else {
+            throw BridgeError(.notFoundError, "that device was not offered")
+        }
+        guard devices.contains(where: { $0.registryID == device.registryID }), device.matches(request.filters) else {
+            throw BridgeError(.notFoundError, "that device is no longer available")
+        }
+        return .selected(device, remember ? .persistent : .session)
     }
 
-    public func cancel() {
-        resolve(.cancelled)
+    func owns(_ token: ChooserToken) -> Bool { view?.token == token }
+
+    func expireView(now: ContinuousClock.Instant) {
+        if let view, now - view.lastSeen > ttl { self.view = nil }
     }
 
-    func markShown() {
-        if shownAt == nil { shownAt = .now }
+    private func liveView(_ token: ChooserToken, now: ContinuousClock.Instant) throws(BridgeError) -> View {
+        expireView(now: now)
+        guard let view, view.token == token else {
+            throw BridgeError(.invalidStateError, "the chooser session has ended")
+        }
+        return view
     }
 
-    func update(_ all: [SerialDevice]) {
-        devices = all.filter { $0.matches(request.filters) }.sorted { ($0.displayName, $0.path) < ($1.displayName, $1.path) }
-        if selectedDevice == nil { selection = nil }
-    }
-
-    private func resolve(_ outcome: ChooserOutcome) {
-        guard self.outcome == nil else { return }
-        self.outcome = outcome
-        onResolve?(outcome)
+    private func offer(_ all: [SerialDevice], to view: inout View) -> [ChooserEntry] {
+        let shown = all.filter { $0.matches(request.filters) }.sorted { ($0.displayName, $0.path) < ($1.displayName, $1.path) }
+        view.offered = [:]
+        return shown.map { device in
+            let id = entryIDs[device.registryID] ?? randomHexID()
+            entryIDs[device.registryID] = id
+            view.offered[id] = device
+            return ChooserEntry(id: id, name: device.displayName, detail: device.chooserDetail)
+        }
     }
 }
 
-/// Shows and hides chooser windows. Implemented by the app; a test double elsewhere.
-@MainActor
-public protocol ChooserPresenter: AnyObject {
-    func present(_ session: ChooserSession)
-    func dismiss(_ session: ChooserSession)
+extension SerialDevice {
+    /// Second line of a chooser row: manufacturer, USB IDs and device node ("Silicon Labs · 10C4:EA60 ·
+    /// cu.usbserial-0001"), or the full path of a non-USB port, whose name is already its node. Extension UI
+    /// only; pages never see it.
+    var chooserDetail: String {
+        guard let usb else { return path }
+        var parts: [String] = []
+        if let maker = usb.manufacturer?.trimmingCharacters(in: .whitespaces), !maker.isEmpty { parts.append(maker) }
+        parts.append(String(format: "%04X:%04X", usb.vendorID, usb.productID))
+        parts.append((path as NSString).lastPathComponent)
+        return parts.joined(separator: " · ")
+    }
 }
 
-/// Runs choosers one at a time (later requests queue), keeps the shown one's device list live, and maps
-/// task cancellation (abandoned requests) to dismissal.
-@MainActor
-public final class ChooserCoordinator: PortChooser {
-    private struct Entry {
-        let session: ChooserSession
-        let continuation: CheckedContinuation<ChooserOutcome, Never>
-    }
-
-    private let devices: any DeviceSource
-    private weak var presenter: (any ChooserPresenter)?
-    private let inputGuard: Duration
-    private var queue: [Entry] = []
-    private var current: Entry?
-    private var observer: UUID?
-
-    public init(devices: any DeviceSource, presenter: any ChooserPresenter, inputGuard: Duration = .milliseconds(500)) {
-        self.devices = devices
-        self.presenter = presenter
-        self.inputGuard = inputGuard
-        observer = devices.addObserver { [weak self] in
-            Task { @MainActor in self?.refresh() }
-        }
-    }
-
-    public var currentSession: ChooserSession? { current?.session }
-
-    public func choose(_ request: ChooserRequest) async -> ChooserOutcome {
-        let session = ChooserSession(request: request, inputGuard: inputGuard)
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                session.onResolve = { [weak self] outcome in self?.finish(session.id, outcome) }
-                queue.append(Entry(session: session, continuation: continuation))
-                if Task.isCancelled {
-                    session.cancel()
-                } else {
-                    advance()
-                }
-            }
-        } onCancel: {
-            Task { @MainActor in session.cancel() }
-        }
-    }
-
-    /// Cancels every chooser for `origin` (its permission was withdrawn, e.g. exception removed).
-    public func cancelAll(origin: String) {
-        for entry in [current].compactMap({ $0 }) + queue where entry.session.request.origin == origin {
-            entry.session.cancel()
-        }
-    }
-
-    private func advance() {
-        guard current == nil, !queue.isEmpty else { return }
-        let next = queue.removeFirst()
-        current = next
-        next.session.update(devices.devices)
-        next.session.markShown()
-        presenter?.present(next.session)
-    }
-
-    private func finish(_ id: UUID, _ outcome: ChooserOutcome) {
-        if let entry = current, entry.session.id == id {
-            current = nil
-            presenter?.dismiss(entry.session)
-            entry.continuation.resume(returning: outcome)
-            advance()
-        } else if let index = queue.firstIndex(where: { $0.session.id == id }) {
-            queue.remove(at: index).continuation.resume(returning: outcome)
-        }
-    }
-
-    private func refresh() {
-        current?.session.update(devices.devices)
-    }
+func randomHexID() -> String {
+    var g = SystemRandomNumberGenerator()
+    return (0..<4).map { _ in String(format: "%08x", g.next() as UInt32) }.joined()
 }
