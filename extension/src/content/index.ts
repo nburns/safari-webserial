@@ -32,10 +32,34 @@ function start(): void {
   const gate = activationGate(() => (navigator as { userActivation?: UserActivation }).userActivation?.isActive === true);
   let background: browser.runtime.Port | null = null;
 
+  // Ports this page holds open. Leaving the page closes them, as Chrome does. Safari may keep the page in the
+  // back/forward cache with this script alive, so the background never sees the content port go away.
+  const opened = new Set<string>();
+  let closingCid = Number.MAX_SAFE_INTEGER;
+
   const toPage = (reply: CallReply): void => {
+    const entry = inFlight.get(reply.cid);
     inFlight.delete(reply.cid);
+    if (entry !== undefined && reply.type === "result") {
+      const req = entry.request;
+      if (req.type === "port.open") opened.add(req.body.port);
+      else if (req.type === "port.close" || req.type === "port.forget") opened.delete(req.body.port);
+    }
     page.postMessage(reply);
   };
+
+  window.addEventListener("pagehide", () => {
+    for (const port of opened) {
+      // Ids from the top of the range never collide with the page's; the replies find no caller and are dropped.
+      const request: CallRequest = { cid: closingCid--, type: "port.close", body: { port } };
+      try {
+        connect().postMessage(request);
+      } catch (err) {
+        console.warn("[webserial] closing a port on pagehide failed", err);
+      }
+    }
+    opened.clear();
+  });
 
   const fail = (cid: number, err: BridgeError): void => toPage({ cid, type: "error", error: err.toWire() });
 

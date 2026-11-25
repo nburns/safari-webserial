@@ -91,9 +91,17 @@ browser.runtime.onConnect.addListener((port) => {
   let inFlight = 0;
   // requestPort ids seen on this port: the page went away when it disconnects, so its badge goes too.
   const requests = new Set<string>();
+  // Ports this page opened. When the page goes away its ports close at once, as in Chrome, rather than at the
+  // app's idle sweep; a reload can then reopen them. A worker restart forgets these, leaving the idle sweep.
+  const opened = new Set<string>();
   port.onDisconnect.addListener(() => {
     open = false;
     for (const request of requests) tracker.settle(origin, request);
+    for (const handle of opened) {
+      link.request("port.close", { port: handle }, origin).catch((err: unknown) => {
+        console.warn("[webserial] closing a departed page's port failed", err);
+      });
+    }
   });
   const reply = (message: CallReply): void => {
     if (!open) return;
@@ -127,7 +135,11 @@ browser.runtime.onConnect.addListener((port) => {
         return handle(req, origin, port.sender?.tab?.id);
       })
       .then(
-        (body) => reply({ cid: req.cid, type: "result", body }),
+        (body) => {
+          if (req.type === "port.open") opened.add(req.body.port);
+          else if (req.type === "port.close" || req.type === "port.forget") opened.delete(req.body.port);
+          reply({ cid: req.cid, type: "result", body });
+        },
         (err: unknown) => reply(toWire(req.cid, err)),
       )
       .finally(() => inFlight--);
