@@ -309,6 +309,15 @@ export type CallReply =
   | { cid: number; type: "result"; body: unknown }
   | { cid: number; type: "error"; error: WireError };
 
+/** Background -> content: "are you still there?" Answered with a `ports.held` call (ADR 0013). */
+export interface ContentQuery {
+  type: "ports.query";
+}
+
+export function isContentQuery(value: unknown): value is ContentQuery {
+  return isPlainObject(value) && value["type"] === "ports.query" && Object.keys(value).length === 1;
+}
+
 /** Validates envelope and body. */
 export function parseCallRequest(value: unknown): CallRequest {
   const envelope = object({ cid: id, type: oneOf(CALL_TYPES), body: (v) => v })(value, "call");

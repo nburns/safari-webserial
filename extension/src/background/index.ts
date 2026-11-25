@@ -5,12 +5,14 @@ import {
   UI_PORT_NAME,
   type CallRequest,
   type CallReply,
+  type ContentQuery,
   type NativeBody,
   parseCallRequest,
 } from "../protocol";
 import { InsecureExceptions } from "./exceptions";
 import { NativeLink } from "./native";
 import { crossOriginFrameError, senderOrigin } from "./origin";
+import { PageRegistry } from "./pages";
 import { isProbeSpec, nativeRateProbe } from "./probe";
 import { TokenBucket } from "./rate";
 import { PublicSuffixList, siteOf } from "./site";
@@ -77,6 +79,14 @@ function toWire(cid: number, err: unknown): CallReply {
   return { cid, type: "error", error: { name: "UnknownError", message: "internal error" } };
 }
 
+// How long a page has to answer ports.query before its ports are closed as abandoned.
+const PAGE_PROBE_MS = 2000;
+const pages = new PageRegistry();
+browser.tabs.onRemoved.addListener((tabId) => pages.tabClosed(tabId));
+browser.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status === "loading") pages.tabNavigated(tabId);
+});
+
 browser.runtime.onConnect.addListener((port) => {
   if (port.name === UI_PORT_NAME) {
     if (!isPopupSender(port.sender, browser.runtime.id, browser.runtime.getURL("popup.html"))) {
@@ -106,16 +116,37 @@ browser.runtime.onConnect.addListener((port) => {
   // Ports this page opened. When the page goes away its ports close at once, as in Chrome, rather than at the
   // app's idle sweep; a reload can then reopen them. A worker restart forgets these, leaving the idle sweep.
   const opened = new Set<string>();
+  let lastHeard = performance.now();
+  const page = {
+    tabId: port.sender?.tab?.id,
+    frameId: port.sender?.frameId,
+    probe: () => {
+      const asked = performance.now();
+      reply({ type: "ports.query" });
+      setTimeout(() => {
+        if (!open || lastHeard >= asked || opened.size === 0) return;
+        console.info("[webserial] a page with open ports stopped answering; closing them");
+        pages.remove(page);
+        page.release();
+      }, PAGE_PROBE_MS);
+    },
+    release: () => {
+      for (const handle of opened) {
+        link.request("port.close", { port: handle }, origin).catch((err: unknown) => {
+          console.warn("[webserial] closing a departed page's port failed", err);
+        });
+      }
+      opened.clear();
+    },
+  };
+  pages.add(page);
   port.onDisconnect.addListener(() => {
     open = false;
+    pages.remove(page);
     for (const request of requests) tracker.settle(origin, request);
-    for (const handle of opened) {
-      link.request("port.close", { port: handle }, origin).catch((err: unknown) => {
-        console.warn("[webserial] closing a departed page's port failed", err);
-      });
-    }
+    page.release();
   });
-  const reply = (message: CallReply): void => {
+  const reply = (message: CallReply | ContentQuery): void => {
     if (!open) return;
     try {
       port.postMessage(message);
@@ -125,6 +156,7 @@ browser.runtime.onConnect.addListener((port) => {
   };
 
   port.onMessage.addListener((message) => {
+    lastHeard = performance.now();
     if (__WEBSERIAL_DEV__) {
       const m = message as { cid?: unknown; type?: unknown; body?: unknown } | null;
       if (m?.type === "dev.probe" && typeof m.cid === "number" && isProbeSpec(m.body)) {
@@ -133,6 +165,12 @@ browser.runtime.onConnect.addListener((port) => {
           (body) => reply({ cid, type: "result", body }),
           (err: unknown) => reply(toWire(cid, err)),
         );
+        return;
+      }
+      if (m?.type === "dev.ballast" && typeof m.cid === "number") {
+        // Marks this worker's web process by its footprint, so a test can find and kill it (ADR 0013).
+        (globalThis as { __ballast?: Uint8Array }).__ballast = new Uint8Array(400 << 20).fill(1);
+        reply({ cid: m.cid, type: "result", body: {} });
         return;
       }
     }

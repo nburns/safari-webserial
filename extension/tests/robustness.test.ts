@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
+import { PageRegistry } from "../src/background/pages";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TokenBucket } from "../src/background/rate";
 import { PublicSuffixList, siteOf } from "../src/background/site";
-import { parseCallRequest } from "../src/protocol";
+import { isContentQuery, parseCallRequest } from "../src/protocol";
 
 const psl = (name: string) => readFileSync(fileURLToPath(new URL(`../../third_party/psl/${name}`, import.meta.url)), "utf8");
 const list = new PublicSuffixList(psl("public_suffix_rules.txt"));
@@ -102,5 +103,58 @@ describe("ports.held", () => {
     expect(parseCallRequest({ cid: 1, type: "ports.held", body: { ports: [port] } })).toMatchObject({ type: "ports.held" });
     expect(() => parseCallRequest({ cid: 1, type: "ports.held", body: { ports: ["x"] } })).toThrow();
     expect(() => parseCallRequest({ cid: 1, type: "ports.held", body: { ports: Array(257).fill(port) } })).toThrow();
+    expect(isContentQuery({ type: "ports.query" })).toBe(true);
+    expect(isContentQuery({ type: "ports.query", cid: 1 })).toBe(false);
+    expect(isContentQuery({ cid: 1, type: "result", body: {} })).toBe(false);
+  });
+});
+
+describe("PageRegistry", () => {
+  const entry = (tabId: number | undefined, frameId: number | undefined) => {
+    const e = { tabId, frameId, released: 0, probed: 0, release: () => void e.released++, probe: () => void e.probed++ };
+    return e;
+  };
+
+  test("releases a frame's previous page when a new page in that frame connects (crashed and reloaded)", () => {
+    const pages = new PageRegistry();
+    const crashed = entry(7, 0);
+    const otherFrame = entry(7, 3);
+    const otherTab = entry(8, 0);
+    for (const e of [crashed, otherFrame, otherTab]) pages.add(e);
+    pages.add(entry(7, 0));
+    expect([crashed.released, otherFrame.released, otherTab.released]).toEqual([1, 0, 0]);
+  });
+
+  test("releases every page of a closed tab, once", () => {
+    const pages = new PageRegistry();
+    const a = entry(7, 0);
+    const b = entry(7, 3);
+    const c = entry(8, 0);
+    for (const e of [a, b, c]) pages.add(e);
+    pages.tabClosed(7);
+    pages.tabClosed(7);
+    expect([a.released, b.released, c.released]).toEqual([1, 1, 0]);
+  });
+
+  test("asks only the navigating tab's pages whether they are still there", () => {
+    const pages = new PageRegistry();
+    const a = entry(7, 0);
+    const b = entry(7, 3);
+    const c = entry(8, 0);
+    for (const e of [a, b, c]) pages.add(e);
+    pages.tabNavigated(7);
+    expect([a.probed, b.probed, c.probed, a.released]).toEqual([1, 1, 0, 0]);
+  });
+
+  test("leaves pages without tab or frame identity alone, and forgets removed ones", () => {
+    const pages = new PageRegistry();
+    const anonymous = entry(undefined, undefined);
+    const gone = entry(7, 0);
+    pages.add(anonymous);
+    pages.add(gone);
+    pages.remove(gone);
+    pages.add(entry(undefined, undefined));
+    pages.add(entry(7, 0));
+    expect([anonymous.released, gone.released]).toEqual([0, 0]);
   });
 });

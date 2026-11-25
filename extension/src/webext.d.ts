@@ -52,4 +52,6 @@ declare namespace browser.tabs {
     id?: number;
   }
   function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
+  const onRemoved: browser.runtime.Event<(tabId: number) => void>;
+  const onUpdated: browser.runtime.Event<(tabId: number, change: { status?: string }) => void>;
 }

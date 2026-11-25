@@ -4,6 +4,7 @@ import {
   MAX_CALLS_IN_FLIGHT,
   type CallReply,
   type CallRequest,
+  isContentQuery,
   parseCallReply,
   parseCallRequest,
 } from "../protocol";
@@ -65,21 +66,29 @@ function start(): void {
 
   const fail = (cid: number, err: BridgeError): void => toPage({ cid, type: "error", error: err.toWire() });
 
+  // Ids from the top of the range: the reply finds no caller and is dropped.
+  const declareHeld = (port: browser.runtime.Port): void => {
+    const held: CallRequest = { cid: closingCid--, type: "ports.held", body: { ports: [...opened].slice(0, 256) } };
+    try {
+      port.postMessage(held);
+    } catch (err) {
+      console.warn("[webserial] declaring open ports failed", err);
+    }
+  };
+
   const connect = (): browser.runtime.Port => {
     if (background !== null) return background;
     const port = browser.runtime.connect({ name: CONTENT_PORT_NAME });
     background = port;
-    if (opened.size > 0) {
-      // A new background worker knows nothing of this page's open ports; tell it, so they still close when
-      // the page goes away. Ids from the top of the range: the reply finds no caller and is dropped.
-      const held: CallRequest = { cid: closingCid--, type: "ports.held", body: { ports: [...opened].slice(0, 256) } };
-      try {
-        port.postMessage(held);
-      } catch (err) {
-        console.warn("[webserial] re-declaring open ports failed", err);
-      }
-    }
+    // A new background worker knows nothing of this page's open ports; tell it, so they still close when the
+    // page goes away.
+    if (opened.size > 0) declareHeld(port);
     port.onMessage.addListener((message) => {
+      if (isContentQuery(message)) {
+        // Proof of life for the background (it closes the ports of pages that stopped answering).
+        declareHeld(port);
+        return;
+      }
       let reply: CallReply;
       try {
         reply = parseCallReply(message);
@@ -114,9 +123,9 @@ function start(): void {
 
   page.onmessage = (event: MessageEvent<unknown>) => {
     if (__WEBSERIAL_DEV__) {
-      // The dev rate probe (background/probe.ts): relayed as is; release builds drop this branch.
+      // Dev calls (background/probe.ts and friends): relayed as is; release builds drop this branch.
       const m = event.data as { cid?: unknown; type?: unknown } | null;
-      if (m?.type === "dev.probe" && typeof m.cid === "number" && !inFlight.has(m.cid)) {
+      if (typeof m?.type === "string" && m.type.startsWith("dev.") && typeof m.cid === "number" && !inFlight.has(m.cid)) {
         inFlight.set(m.cid, { request: m as CallRequest, resends: MAX_RESENDS });
         connect().postMessage(m);
         return;

@@ -34,6 +34,8 @@ export function installDevHooks(bridge: PageBridge, nonce: string): void {
     /** Native-leg rate probe (ADR 0013): {perSecond, seconds, bytes, holds}. */
     probe: (spec: { perSecond: number; seconds: number; bytes: number; holds: number }) =>
       bridge.devCall("dev.probe", spec, (spec.seconds + 60) * 1000),
+    /** Makes the background worker's process 400 MB larger, to find it for a kill test (ADR 0013). */
+    ballast: () => bridge.devCall("dev.ballast", {}, 10_000),
     echo,
     async echoSweep(sizes: number[]) {
       const out = [];
