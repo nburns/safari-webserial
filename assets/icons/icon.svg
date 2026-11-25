@@ -1,18 +1,25 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Full-bleed extension icon (manifest "icons": Safari Settings, extension lists). -->
+<!-- Full-bleed extension icon (manifest "icons": Safari Settings, extension lists):
+     the toolbar glyph on a plain gray tile. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3486ea"/>
-      <stop offset="1" stop-color="#0d5bc8"/>
+      <stop offset="0" stop-color="#ececee"/>
+      <stop offset="1" stop-color="#c7c9cd"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d9dbde"/>
+      <stop offset="1" stop-color="#9ea3ac"/>
     </linearGradient>
   </defs>
   <rect width="64" height="64" rx="14.5" fill="url(#bg)"/>
-  <g transform="translate(32 32) scale(0.82) translate(-32 -32) rotate(-42 32 32) translate(32 32) scale(0.78) translate(-41 -32)">
-    <g stroke="#ffffff" stroke-width="5" fill="none" stroke-linecap="round">
-      <path d="M0 26.5C6 26.5 6 37.5 12 37.5C18 37.5 18 26.5 24 26.5C30 26.5 30 37.5 36 37.5C42 37.5 42 26.5 48 26.5C54 26.5 54 37.5 60 37.5H62"/>
-      <path d="M0 37.5C6 37.5 6 26.5 12 26.5C18 26.5 18 37.5 24 37.5C30 37.5 30 26.5 36 26.5C42 26.5 42 37.5 48 37.5C54 37.5 54 26.5 60 26.5H62"/>
-    </g>
-    <rect x="60" y="20.5" width="20" height="23" rx="5.5" fill="#ffffff"/>
+  <g transform="rotate(-42 32 32) translate(32 32) scale(0.95) translate(-30 -32)">
+    <path d="M2 36.5H8C12 36.5 12 27.5 16 27.5C20 27.5 20 36.5 24 36.5C28 36.5 28 27.5 32 27.5H34" stroke="#36a852" stroke-width="3.8" fill="none" stroke-linecap="round"/>
+    <path d="M2 27.5H8C12 27.5 12 36.5 16 36.5C20 36.5 20 27.5 24 27.5C28 27.5 28 36.5 32 36.5H34" stroke="#e0453a" stroke-width="3.8" fill="none" stroke-linecap="round"/>
+    <path d="M16 27.5C20 27.5 20 36.5 24 36.5" stroke="#36a852" stroke-width="3.8" fill="none" stroke-linecap="butt"/>
+    <rect x="22" y="21" width="8" height="4.5" rx="2.25" fill="url(#metal)"/>
+    <rect x="22" y="38.5" width="8" height="4.5" rx="2.25" fill="url(#metal)"/>
+    <rect x="30" y="21" width="22" height="22" rx="3" fill="#232327" stroke="#a7aab1" stroke-width="1.8"/>
+    <rect x="52" y="26" width="5" height="12" rx="1.5" fill="url(#metal)"/>
   </g>
 </svg>
