@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ESP Web Tools harness</title>
+<style>body { font: 14px system-ui; margin: 24px; }</style>
+<h1>ESP Web Tools over the extension's navigator.serial</h1>
+<p>Test tooling (M6 hardware matrix): the released <code>esp-web-tools</code> install button, served locally, flashing
+MicroPython (test-harness/firmware, from fetch-firmware.sh) to an ESP32. Click Connect, pick the board, Install.</p>
+<esp-web-install-button manifest="/espwebtools/manifest.json"></esp-web-install-button>
+<script type="module" src="/node_modules/esp-web-tools/dist/web/install-button.js"></script>

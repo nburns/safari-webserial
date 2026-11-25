@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MicroPython REPL session</title>
+<style>
+  body { font: 13px ui-monospace, monospace; margin: 16px; }
+  #term { white-space: pre-wrap; background: #111; color: #ddd; padding: 8px; min-height: 300px; }
+</style>
+<h1>MicroPython REPL over the extension's navigator.serial</h1>
+<p>Test tooling (M6 hardware matrix). Uses a port this origin was granted. ?auto&amp;t=&lt;epoch ms&gt; types a scripted
+interactive session a key at a time (tab completion, history, Ctrl-C, Ctrl-D) and POSTs results/repl.json.</p>
+<pre id="term"></pre>
+<script>
+const params = new URLSearchParams(location.search);
+const term = document.getElementById("term");
+const enc = new TextEncoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Matches /\x1b\[[0-9;]*[A-Za-z]/g without control characters in the source.
+const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*[A-Za-z]", "g");
+
+async function session(port) {
+  await port.open({ baudRate: 115200 });
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  const reader = port.readable.getReader();
+  const writer = port.writable.getWriter();
+  const dec = new TextDecoder();
+  let text = "";
+  const pump = (async () => {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = dec.decode(value, { stream: true });
+      text += chunk;
+      term.textContent += chunk.replace(ANSI, "");
+    }
+  })().catch((err) => { text += `\n[read error ${err.name}: ${err.message}]`; });
+
+  const until = async (pred, ms = 8000) => {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      if (pred(text)) return true;
+      await sleep(10);
+    }
+    return false;
+  };
+  // A key at a time, ~25 ms apart: what a person typing at speed sends.
+  const type = async (keys) => {
+    for (const k of keys) {
+      await writer.write(enc.encode(k));
+      await sleep(25);
+    }
+  };
+  const steps = [];
+  const step = async (name, keys, expect, ms) => {
+    const mark = text.length;
+    const t0 = performance.now();
+    await type(keys);
+    const ok = await until((t) => expect(t.slice(mark)), ms);
+    steps.push({ name, ok, ms: Math.round(performance.now() - t0), got: text.slice(mark).replace(ANSI, "").slice(-120) });
+    return ok;
+  };
+  const prompt = (t) => t.endsWith(">>> ");
+
+  try {
+    await step("sync", ["\x03", "\x03", "\r"], prompt);
+    await step("version", [..."import sys; sys.implementation.name, sys.version", "\r"], (t) => t.includes("('micropython', '3.4.0; MicroPython v1.29.0") && prompt(t));
+    await step("lambda", [..."sq = lambda n: n * n", "\r"], prompt);
+    await step("call", [..."sq(12)", "\r"], (t) => t.includes("\r\n144\r\n") && prompt(t));
+    await step("tab completion", [..."sys.impl", "\t"], (t) => t.includes("ementation"));
+    await step("finish completed line", [".name", "\r"], (t) => t.includes("'micropython'") && prompt(t));
+    await step("history (up arrow) and edit", ["\x1b[A", "\r"], (t) => t.includes("'micropython'") && prompt(t));
+    await step("start long loop", [..."import time", "\r", ..."for i in range(100000): time.sleep_ms(10)", "\r", "\r"], (t) => t.includes("for i in range"), 3000);
+    await sleep(500);
+    await step("Ctrl-C interrupts", ["\x03"], (t) => t.includes("KeyboardInterrupt") && prompt(t));
+    await step("Ctrl-D soft reboot", ["\x04"], (t) => t.includes("soft reboot") && prompt(t), 10_000);
+    await step("state reset after reboot", [..."'sq' in globals()", "\r"], (t) => t.includes("False") && prompt(t));
+    // A burst bigger than one USB packet, echoed back while it is still arriving.
+    const long = "x = '" + "abcdefghij".repeat(40) + "'";
+    await step("400-char line", [long, "\r"], prompt);
+    await step("len", [..."len(x)", "\r"], (t) => t.includes("\r\n400\r\n") && prompt(t));
+  } finally {
+    await reader.cancel();
+    await pump;
+    reader.releaseLock();
+    writer.releaseLock();
+    await port.close();
+  }
+  return steps;
+}
+
+async function run() {
+  const result = { at: new Date().toISOString() };
+  try {
+    const [port] = await navigator.serial.getPorts();
+    if (port === undefined) throw new Error("no granted port");
+    result.steps = await session(port);
+    result.ok = result.steps.every((s) => s.ok);
+  } catch (err) {
+    result.error = `${err.name}: ${err.message}`;
+    result.ok = false;
+  }
+  term.textContent += `\n\n${result.ok ? "PASS" : "FAIL"} ${JSON.stringify(result.steps?.filter((s) => !s.ok) ?? result.error)}`;
+  const res = await fetch("/results", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ test: "/repl", ...result }),
+  });
+  if (!res.ok) term.textContent += `\nresult upload failed: ${res.status}`;
+}
+
+const fresh = params.has("t") && Math.abs(Date.now() - Number(params.get("t"))) < 30_000;
+if (params.has("auto") && fresh) void run();
+</script>

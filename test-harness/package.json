@@ -7,6 +7,7 @@
     "serve": "node server.mjs"
   },
   "devDependencies": {
+    "esp-web-tools": "10.5.2",
     "esptool-js": "0.7.1",
     "spark-md5": "3.0.2"
   }

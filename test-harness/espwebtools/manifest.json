@@ -1,0 +1,11 @@
+{
+  "name": "MicroPython (WebSerial for Safari test harness)",
+  "version": "1.29.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [{ "path": "/esptool/firmware/ESP32_GENERIC-20260824-v1.29.0.bin", "offset": 4096 }]
+    }
+  ]
+}

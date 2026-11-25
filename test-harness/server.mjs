@@ -143,6 +143,9 @@ const server = createServer((req, res) => {
       return send(res, 200, TYPES[".html"], readFileSync(join(here, "esptool.html")));
     }
   }
+  if (pathname === "/espwebtools") return send(res, 200, TYPES[".html"], readFileSync(join(here, "espwebtools.html")));
+  if (pathname === "/espwebtools/manifest.json") return send(res, 200, TYPES[".json"], readFileSync(join(here, "espwebtools/manifest.json")));
+  if (pathname === "/repl") return send(res, 200, TYPES[".html"], readFileSync(join(here, "repl.html")));
   if (pathname === "/perf") return send(res, 200, TYPES[".html"], readFileSync(join(here, "perf.html")));
   if (pathname === "/exclusive") return send(res, 200, TYPES[".html"], readFileSync(join(here, "exclusive.html")));
   if (pathname === "/resources/testharnessreport.js") {
