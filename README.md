@@ -26,20 +26,29 @@ Something not working? See [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## How it works
 
-```
-┌─ Safari ────────────────────────────────┐    ┌─ WebSerial agent (launchd, no UI) ───────────┐
-│  page world: serial-polyfill.js         │    │  Chooser sessions (origin-scoped, TTL)       │
-│    ↕ postMessage, nonce-keyed channel   │    │  Grants store (per-origin, revocable)        │
-│  content script (isolated world)        │    │  SerialCore: IOKit enumeration,              │
-│    ↕ browser.runtime Port               │    │    POSIX/termios I/O                         │
-│  background service worker ◄─ popup     │    └──────────────────▲───────────────────────────┘
-│    ↕ connectNative Port (JSON+base64)   │                       │ XPC (app-group Mach service)
-│  appex: SafariWebExtensionHandler ──────┼───────────────────────┘
-│  (sandboxed, thin relay only)           │
-└─────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph safari["Safari"]
+        page["serial-polyfill.js<br><i>page world</i>"]
+        content["content script<br><i>isolated world</i>"]
+        background["background<br>service worker"]
+        popup["toolbar popup<br>chooser · site settings"]
+        appex["appex<br><i>sandboxed thin relay</i>"]
+        page <-- "postMessage, nonce-keyed channel" --> content
+        content <-- "runtime Port" --> background
+        popup --- background
+        background <-- "connectNative Port" --> appex
+    end
+    subgraph agent["WebSerial agent"]
+        sessions["chooser sessions<br>per-origin grant store"]
+        serialcore["SerialCore<br>IOKit · termios I/O"]
+        sessions --- serialcore
+    end
+    appex <-- "XPC" --> sessions
+    serialcore --- devices["/dev/cu.*"]
 ```
 
-Serial I/O lives in the main app, not the sandboxed app extension, which is a thin relay. The toolbar popup draws the chooser and site settings, but the agent decides what it may show and what a selection may grant. Design rationale and alternatives are recorded in [docs/decisions/](docs/decisions/).
+Serial I/O lives in the main app — a faceless launchd agent — not the sandboxed app extension, which is a thin relay. The toolbar popup draws the chooser and site settings, but the agent decides what it may show and what a selection may grant. Design rationale and alternatives are recorded in [docs/decisions/](docs/decisions/).
 
 ## Security model
 
