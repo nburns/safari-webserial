@@ -715,13 +715,16 @@ extension SerialPort {
         let h = Harness(user: .picks(.session), devices: [usbDevice("/dev/cu.x", registryID: 1)])
         let port = granted(await h.requestPort())!
         let known: [[String: Any]] = [["port": port, "epoch": 0, "connected": true]]
+        // Measured from before the hold starts: Task.sleep can overrun on a loaded runner, so capturing
+        // start after it would shrink the interval spuriously. The hold runs its full 300ms deadline (the
+        // unrelated device never touches this origin's list); an early wake would return far sooner.
+        let start = ContinuousClock.now
         async let held = watch(h, known: known, waitMs: 300)
         try await Task.sleep(for: .milliseconds(50))
         // An unrelated device plugs in: the origin's own list is unchanged, so it learns nothing.
         h.devices.set([usbDevice("/dev/cu.x", registryID: 1), usbDevice("/dev/cu.y", registryID: 3, vendor: 0x1A86, serial: "Z")])
-        let start = ContinuousClock.now
         #expect(await held?.count == 1)
-        #expect(ContinuousClock.now - start >= .milliseconds(150), "an unrelated device ended the hold early")
+        #expect(ContinuousClock.now - start >= .milliseconds(250), "an unrelated device ended the hold early")
         #expect(await watch(h, known: [], waitMs: 0, origin: originB)?.isEmpty == true)
     }
 

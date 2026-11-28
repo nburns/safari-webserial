@@ -248,8 +248,10 @@ private func payloads(_ value: Any) -> [Data] {
     /// A victim origin holding a granted, open PTY port and a loopback stream with a canary in it.
     static func victimSetup() async throws -> Victim {
         let pty = try PTYPair()
-        let h = Harness(user: .picks(.persistent), devices: [usbDevice(pty.first, registryID: 1)], limits: limits())
-        let port = try #require(granted(await h.requestPort(origin: victim)))
+        let device = usbDevice(pty.first, registryID: 1)
+        let h = Harness(user: .picks(.persistent), devices: [device], limits: limits())
+        // Pre-seed the grant rather than race the chooser select against the 20ms fuzz deadline (flaky on CI).
+        let port = try h.grants.add(origin: victim, device: device, lifetime: .persistent).id.raw
         #expect(await h.open(port, stream: hexID("e"), origin: victim).errorName == nil)
         let loopback = hexID("d")
         #expect(await h.send("loopback.open", origin: victim, ["stream": loopback]).errorName == nil)

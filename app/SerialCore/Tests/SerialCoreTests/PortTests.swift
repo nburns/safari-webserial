@@ -26,6 +26,13 @@ struct PortTests {
         return (pair, a, b)
     }
 
+    // LatencyActivity is a process-wide singleton; a prior test's port may still be releasing it
+    // asynchronously (close() releases on a background queue, deinit on dealloc). Tests run serially
+    // (make test uses --no-parallel), so once it drains to idle nothing re-acquires it here.
+    private func awaitLatencyActivityIdle() async throws {
+        for _ in 0..<200 where LatencyActivity.shared.isActive { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
     @Test func bytesFlowBothWays() async throws {
         let (pair, a, b) = try await openPair()
         try await a.write(Data("ping".utf8))
@@ -270,12 +277,14 @@ struct PortTests {
     }
 
     @Test func appNapIsHeldWhilePortsAreOpen() async throws {
+        try await awaitLatencyActivityIdle()
         #expect(!LatencyActivity.shared.isActive)
         let (pair, a, b) = try await openPair()
         #expect(LatencyActivity.shared.isActive)
         await a.close()
         #expect(LatencyActivity.shared.isActive)
         await b.close()
+        try await awaitLatencyActivityIdle()
         #expect(!LatencyActivity.shared.isActive)
         _ = pair
     }
