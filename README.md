@@ -1,10 +1,14 @@
+<p align="center">
+  <img src="assets/icons/app-icon.svg" alt="WebSerial for Safari" width="128" height="128">
+</p>
+
 # WebSerial for Safari
 
 The [Web Serial API](https://wicg.github.io/serial/) for Safari on macOS: an open-source Safari Web Extension plus native host app that lets sites like [ESP Web Tools](https://esphome.github.io/esp-web-tools/), [web.esphome.io](https://web.esphome.io), and esptool-js talk to serial devices from Safari.
 
 Safari does not implement Web Serial and WebKit's position is opposed. This project bridges the gap with a full-spec `navigator.serial` polyfill injected by a Safari Web Extension, backed by a faceless native macOS agent that owns the hardware and the per-origin grant store and enforces every permission decision. The chooser and site settings live in the extension's toolbar popup.
 
-**Status: 0.1.0.** Works with ESP Web Tools, web.esphome.io, esptool-js and MicroPython REPLs on macOS 14 and later. See `todos/` for the roadmap.
+**Status: 1.0.0.** Works with ESP Web Tools, web.esphome.io, esptool-js and MicroPython REPLs on macOS 14 and later. See `todos/` for the roadmap.
 
 ## Install
 

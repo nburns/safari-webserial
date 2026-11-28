@@ -33,7 +33,7 @@ targets:
       path: WebSerial/Info.plist
       properties:
         CFBundleDisplayName: WebSerial for Safari
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "1.0.0"
         WSAppGroupIdentifier: $(TeamIdentifierPrefix)io.burns.webserial
         NSHumanReadableCopyright: "MIT License"
         CFBundleIconFile: AppIcon
@@ -94,7 +94,7 @@ targets:
       path: Extension/Info.plist
       properties:
         CFBundleDisplayName: WebSerial for Safari
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "1.0.0"
         WSAppGroupIdentifier: $(TeamIdentifierPrefix)io.burns.webserial
         NSExtension:
           NSExtensionPointIdentifier: com.apple.Safari.web-extension

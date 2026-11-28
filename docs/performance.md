@@ -1,6 +1,6 @@
 # Performance (M6 release pass)
 
-End-to-end measurements of the v0.1.0 bridge, compared with M0 (ADR 0006) and M5 (ADR 0013). No design decision changed, so there is no new ADR. One implementation fix landed (below), and the read-coalescing knobs stay as they are.
+End-to-end measurements of the v1.0.0 bridge, compared with M0 (ADR 0006) and M5 (ADR 0013). No design decision changed, so there is no new ADR. One implementation fix landed (below), and the read-coalescing knobs stay as they are.
 
 Setup:
 - 2026-11-25, macOS 27.0.1, Safari 27.0.1.

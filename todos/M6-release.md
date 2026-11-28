@@ -10,5 +10,5 @@
   - [x] MicroPython REPL on CP210x from a Safari page: scripted interactive session passes 13/13 steps (`test-harness/repl.html`) on the dev build and the hookless DMG build
 - [x] Notarized DMG (`make release-dmg`, `scripts/release.sh`); GitHub Actions release workflow (`.github/workflows/release.yml`, actionlint clean, not run: no remote)
 - [ ] README: install guide with chooser screenshots, troubleshooting (guide and troubleshooting done; screenshots wait for the popup polish sign-off)
-- [ ] CONTRIBUTING.md finalized; cut v0.1.0 (CONTRIBUTING done; local tag after the final DMG)
+- [ ] CONTRIBUTING.md finalized; cut v1.0.0 (CONTRIBUTING done; tag + GitHub Release after the final DMG)
 - [x] Release pipeline asserts the shipped `polyfill.js` has no dev hooks (`__webserialDev` absent; built without `WEBSERIAL_DEV`): `scripts/check-release-bundle.sh` in release.sh and the workflow; `extension/tests/release-check.test.ts` proves it fails on a dev build

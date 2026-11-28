@@ -4,7 +4,7 @@
 #
 #   NOTARY_PROFILE=<notarytool keychain profile> scripts/release.sh
 #
-# Optional: NOTARY_KEYCHAIN (keychain holding the profile), RELEASE_TAG (e.g. v0.1.0; must match the app's
+# Optional: NOTARY_KEYCHAIN (keychain holding the profile), RELEASE_TAG (e.g. v1.0.0; must match the app's
 # version), RELEASE_DIR (output directory, default build/release), RELEASE_ALLOW_DIRTY=1 (test builds from a
 # working tree with uncommitted changes).
 # Output: $RELEASE_DIR/WebSerial-<version>.dmg and its .sha256.

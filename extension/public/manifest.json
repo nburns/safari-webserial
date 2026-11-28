@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WebSerial for Safari",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Web Serial API for Safari, bridged to serial hardware by the WebSerial host app.",
   "background": {
     "service_worker": "background.js"
