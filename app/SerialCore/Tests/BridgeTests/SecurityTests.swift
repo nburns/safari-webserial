@@ -165,7 +165,9 @@ import Testing
 
     @Test func viewExpiresWithoutPollsButTheRequestStaysPending() async throws {
         var limits = Harness.limits()
-        limits.chooserViewTTL = .milliseconds(150)
+        // Headroom over the 100ms keep-alive sleeps below: a 150ms TTL left only ~50ms, which a sleep
+        // overrun on a loaded CI runner can eat, expiring the view before its keep-alive poll.
+        limits.chooserViewTTL = .milliseconds(300)
         let h = Harness(devices: [usbDevice("/dev/cu.x", registryID: 1)], limits: limits)
         async let reply = h.requestPort(waitMs: 2000)
         let chooser = try #require(await h.openChooser())
@@ -173,7 +175,8 @@ import Testing
         #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == nil, "a poll keeps it alive")
         try await Task.sleep(for: .milliseconds(100))
         #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == nil)
-        try await Task.sleep(for: .milliseconds(300))
+        // Well past the TTL since the last poll, so the view expires.
+        try await Task.sleep(for: .milliseconds(500))
         #expect(await h.ui("ui.chooser.poll", ["session": chooser.session]).errorName == "InvalidStateError")
         #expect(await h.select(chooser, chooser.deviceIDs[0]).errorName == "InvalidStateError")
         #expect(h.grants.allGrants.isEmpty)
