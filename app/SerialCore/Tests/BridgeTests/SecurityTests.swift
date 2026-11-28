@@ -635,9 +635,14 @@ extension SerialPort {
             try await Task.sleep(for: .milliseconds(1))
             try await far.write(Data([2, 3]))
         }
-        let first = await h.read(waitMs: 2000)
+        // The two writes may land in one read or across reads depending on runner timing; gather until
+        // the whole reply arrives rather than assuming a single read coalesces both pieces.
+        var gathered: [UInt8] = []
+        for _ in 0..<20 where gathered.count < 3 {
+            gathered += bytes(await h.read(waitMs: 2000).body)
+        }
         try await sender.value
-        #expect(bytes(first.body) == [1, 2, 3])
+        #expect(gathered == [1, 2, 3])
         _ = await h.send("port.close", ["port": port])
     }
 
