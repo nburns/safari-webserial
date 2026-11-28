@@ -639,7 +639,7 @@ extension SerialPort {
         // the whole reply arrives rather than assuming a single read coalesces both pieces.
         var gathered: [UInt8] = []
         for _ in 0..<20 where gathered.count < 3 {
-            gathered += bytes(await h.read(waitMs: 2000).body)
+            gathered += bytes(await h.read(offset: gathered.count, waitMs: 2000).body)
         }
         try await sender.value
         #expect(gathered == [1, 2, 3])
