@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a change. Read README.md, AGENTS.md and docs/decisions/ first.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can't you do today? Name the site or workflow if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Fit with the project
+      options:
+        - label: This does not weaken any security invariant in AGENTS.md (pages can't enumerate, origins are browser-asserted, native-side validation, XPC peer check, plain-HTTP warning chooser, no network code).
+          required: true
+        - label: It is consistent with the Web Serial spec (https://wicg.github.io/serial/), not invented semantics.
+          required: true

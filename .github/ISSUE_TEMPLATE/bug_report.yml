@@ -1,0 +1,69 @@
+name: Bug report
+description: Something works in Chrome or Firefox Web Serial but not here, or misbehaves in Safari.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: WebSerial version
+      description: From the DMG name or the app's `CFBundleShortVersionString`.
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "14.6 (23G80)"
+    validations:
+      required: true
+  - type: input
+    id: safari
+    attributes:
+      label: Safari version
+      placeholder: "17.6"
+    validations:
+      required: true
+  - type: input
+    id: site
+    attributes:
+      label: Site
+      description: The page that was talking to the device (scheme included).
+      placeholder: https://web.esphome.io
+  - type: input
+    id: device
+    attributes:
+      label: Adapter / device
+      description: USB-UART chip and, if you have it, VID:PID.
+      placeholder: "CP2102 (10c4:ea60), ESP32 dev board"
+  - type: textarea
+    id: expected
+    attributes:
+      label: What happened vs. what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click Connect, pick ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >
+        Web Inspector console, and agent logs if relevant
+        (`/usr/bin/log show --last 10m --predicate 'subsystem == "io.burns.webserial"'`).
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before filing
+      options:
+        - label: I searched existing issues.
+          required: true

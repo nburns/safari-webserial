@@ -145,4 +145,4 @@ The list in [AGENTS.md](AGENTS.md#hard-rules) is non-negotiable. In short:
 - plain-HTTP origins get the warning chooser;
 - there is no network code.
 
-Pull requests that weaken any of these will be declined. Report security problems privately to the maintainer rather than in a public issue.
+Pull requests that weaken any of these will be declined. Report security problems as a regular issue (see [SECURITY.md](SECURITY.md)).
