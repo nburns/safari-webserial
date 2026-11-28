@@ -45,9 +45,11 @@ install-app:
 release-dmg:
 	NOTARY_PROFILE="$(NOTARY_PROFILE)" ./scripts/release.sh
 
+# swift test --no-parallel: LatencyActivity is process-wide and the fuzz suite uses tight chooser
+# deadlines, so cross-suite parallel execution races (green locally, red on higher-core CI runners).
 test:
 	cd extension && npm test
-	cd app/SerialCore && swift test
+	cd app/SerialCore && swift test --no-parallel
 
 clean:
 	rm -rf extension/dist "$(XCODEPROJ)"
