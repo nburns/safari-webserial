@@ -58,6 +58,10 @@ Serial I/O lives in the main app — a faceless launchd agent — not the sandbo
 - Plain-HTTP sites get a warning chooser instead of a refusal; granting under that warning is the consent.
 - No network code, no telemetry.
 
+## Resource usage
+
+WebSerial stays out of the way. The agent isn't a login item that runs all the time: macOS starts it the first time a page asks for serial access, and it exits about a minute after Safari quits. While Safari is open and no port is in use, it sits at roughly 7 MB of memory with no CPU use and no timers or polling, so it never wakes your Mac on its own. While a port is open it asks only that reads not be delayed. Your Mac can still go to sleep as usual. The extension itself only loads on sites you've allowed.
+
 ## Building
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup, test matrix and release process. Building requires Xcode 16+, [XcodeGen](https://github.com/yonaskolb/XcodeGen), Node 20+, and `socat` for the SerialCore PTY tests.
