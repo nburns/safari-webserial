@@ -4,18 +4,18 @@
 
 # WebSerial for Safari
 
-The [Web Serial API](https://wicg.github.io/serial/) for Safari on macOS: a Safari Web Extension plus a native host app that lets sites like [ESP Web Tools](https://esphome.github.io/esp-web-tools/), [web.esphome.io](https://web.esphome.io), and esptool-js talk to serial devices from Safari.
+The [Web Serial API](https://wicg.github.io/serial/) lets websites read from and write to serial devices: microcontroller boards, 3D printers, and anything else that shows up as a serial port, whether wired directly or through a USB adapter. It's what lets a web page flash firmware, configure hardware or open a console, with the user picking which device the site may use.
 
-Safari does not implement Web Serial, so the extension injects a full-spec `navigator.serial` polyfill into pages. A faceless native agent owns the hardware, the per-origin grants, and every permission decision; the device chooser and site settings live in the extension's toolbar popup.
+Safari doesn't implement Web Serial. WebSerial for Safari adds it on macOS with a Safari Web Extension and a native host app. The extension injects a full-spec `navigator.serial` into the pages you allow; a faceless native agent owns the hardware, the per-site grants, and every permission decision; the device chooser and site settings live in the extension's toolbar popup.
 
-Works with ESP Web Tools, web.esphome.io, esptool-js and MicroPython REPLs on macOS 14 and later.
+Requires macOS 14 or later.
 
 ## Install
 
 1. Download `WebSerial-<version>.dmg` from the releases page. It is signed and notarized; a `.sha256` file is published next to it if you want to verify the download.
 2. Drag **WebSerial** into **Applications** and open it once. It has no window, Dock icon or menu — it registers its background service and shows a single alert whose button takes you to the next step.
 3. In Safari, turn on **WebSerial for Safari** under **Settings → Extensions**.
-4. On a site that uses Web Serial (for example [web.esphome.io](https://web.esphome.io)), click the WebSerial toolbar button and choose **Always Allow on This Website**. The extension only runs on sites you allow; `navigator.serial` doesn't exist anywhere else.
+4. On a site that uses Web Serial, click the WebSerial toolbar button and choose **Always Allow on This Website**. The extension only runs on sites you allow; `navigator.serial` doesn't exist anywhere else.
 5. Click the site's own **Connect** button and pick your device in the chooser. Access lasts for the Safari session, or across restarts if you choose to remember it. The same popup lists every site's access and revokes it at any time.
 
 Plain-HTTP sites (a Home Assistant on your LAN, say) work too; their chooser warns that anyone who can tamper with the site's traffic could use the device.
